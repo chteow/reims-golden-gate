@@ -365,6 +365,14 @@ def run_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def default_pins_path() -> Path:
+    here = Path(__file__).resolve().parent
+    for cand in (here.parent / 'golden-gate-engine-lock.json', here.parent / 'manifest' / 'pins.json'):
+        if cand.is_file():
+            return cand
+    return here.parent / 'manifest' / 'pins.json'
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--ipsw', type=Path, required=True, help='Path to macOS 27 Restore .ipsw')
@@ -376,7 +384,7 @@ def main() -> None:
     p.add_argument('--qemu-img', type=Path)
     p.add_argument('--kit', type=Path)
     p.add_argument('--cache-dir', type=Path, default=Path.home() / '.cache' / 'reims-golden-gate')
-    p.add_argument('--pins', type=Path, default=Path(__file__).resolve().parent.parent / 'manifest' / 'pins.json')
+    p.add_argument('--pins', type=Path, default=default_pins_path())
     p.add_argument('--dry-run', action='store_true')
     args = p.parse_args()
     raise SystemExit(run_build(args))
