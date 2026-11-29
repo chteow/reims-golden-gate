@@ -149,8 +149,9 @@ class IPSWBridgeServer:
 
 
 def discover_donor_vm(explicit_dir: Path | None) -> dict | None:
-    """Locate a Reims macOS VM directory with SSH configuration suitable as an ephemeral builder."""
+    """Locate a Reims macOS VM directory suitable as an ephemeral builder."""
     candidates: list[Path] = []
+    default_qemu = ''
     if explicit_dir:
         candidates.append(explicit_dir)
     local_app = os.environ.get('LOCALAPPDATA', '')
@@ -158,38 +159,50 @@ def discover_donor_vm(explicit_dir: Path | None) -> dict | None:
     if settings_file.is_file():
         try:
             settings = json.loads(settings_file.read_text(encoding='utf-8'))
-            for vm_file in settings.get('virtual_machines', []):
+            default_qemu = settings.get('QemuExecutable') or settings.get('qemu_executable') or ''
+            for vm_file in settings.get('VirtualMachines') or settings.get('virtual_machines') or []:
                 vm_p = Path(vm_file)
                 if vm_p.is_file():
                     meta = json.loads(vm_p.read_text(encoding='utf-8'))
                     d = meta.get('directory') or meta.get('Directory')
                     if d:
-                        candidates.append(Path(d))
+                        cand = Path(d)
+                        candidates.append(cand if cand.is_absolute() else (vm_p.parent / cand).resolve())
                     else:
                         candidates.append(vm_p.with_suffix('.data'))
         except Exception:
             pass
 
+    discovered = []
     for vm_dir in candidates:
         cfg_p = vm_dir / 'state' / 'config.json'
         guest_p = vm_dir / 'state' / 'guest.json'
-        key_p = vm_dir / 'state' / 'id_ed25519'
         if not cfg_p.is_file():
             continue
         try:
             cfg = json.loads(cfg_p.read_text(encoding='utf-8'))
             guest = json.loads(guest_p.read_text(encoding='utf-8')) if guest_p.is_file() else {}
+            key_p = vm_dir / 'state' / 'ssh' / 'id_ed25519'
+            if not key_p.is_file():
+                key_p = vm_dir / 'state' / 'id_ed25519'
             disk = cfg.get('active_disk') or cfg.get('base_disk')
+            qemu = cfg.get('qemu_executable') or default_qemu
             if disk and Path(disk).is_file():
-                return {
+                is_gg = str(cfg.get('rom', '')).lower().endswith('reimsgraphics.rom')
+                discovered.append((is_gg, {
                     'vm_dir': str(vm_dir),
                     'config': cfg,
                     'guest': guest,
                     'key': str(key_p) if key_p.is_file() else '',
-                }
+                    'qemu': qemu,
+                }))
         except Exception:
             continue
-    return None
+    if not discovered:
+        return None
+    # Prefer standard Tahoe/non-Golden-Gate donor VM first.
+    discovered.sort(key=lambda item: item[0])
+    return discovered[0][1]
 
 
 def free_port() -> int:
@@ -252,8 +265,9 @@ def run_build(args: argparse.Namespace) -> int:
             print(json.dumps(report, indent=2))
         return 0
 
-    qemu_img = Path(args.qemu_img) if args.qemu_img else Path(donor['config']['qemu_executable']).parent / 'qemu-img.exe'
-    qemu_exe = Path(args.qemu_exe) if args.qemu_exe else Path(donor['config']['qemu_executable'])
+    donor_qemu = donor.get('qemu') or donor['config'].get('qemu_executable') or ''
+    qemu_exe = Path(args.qemu_exe) if args.qemu_exe else Path(donor_qemu)
+    qemu_img = Path(args.qemu_img) if args.qemu_img else (qemu_exe.parent / 'qemu-img.exe')
     if not qemu_img.is_file() or not qemu_exe.is_file():
         raise FileNotFoundError(f'QEMU binaries missing for builder pass: {qemu_exe} / {qemu_img}')
 
