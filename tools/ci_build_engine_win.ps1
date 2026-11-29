@@ -94,30 +94,39 @@ $env:MSYS2_PATH_TYPE = 'inherit'
 $env:RUSTUP_TOOLCHAIN = $rustToolchain
 $env:CARGO_TARGET_DIR = $distTarget
 
-$msysCmd = @"
+$cargoBinU = & $bash -lc "cygpath -u '$($cargoBin.Replace('\','/'))'"
+$reimsU = & $bash -lc "cygpath -u '$($reimsSrc.Replace('\','/'))'"
+$targetU = & $bash -lc "cygpath -u '$($distTarget.Replace('\','/'))'"
+$qbuildU = & $bash -lc "cygpath -u '$($qemuBuild.Replace('\','/'))'"
+$pkgListU = & $bash -lc "cygpath -u '$($msysPkgList.Replace('\','/'))'"
+
+$buildScript = Join-Path $work 'build_clang64.sh'
+$scriptBody = @"
+#!/usr/bin/env bash
 set -euo pipefail
-export PATH="$(& $bash -lc "cygpath -u '$cargoBin'"):/clang64/bin:/usr/bin:\$PATH"
-export CC=clang CXX=clang++ AR=llvm-ar CMAKE_GENERATOR="MSYS Makefiles"
-export CC_x86_64_pc_windows_gnullvm=clang CXX_x86_64_pc_windows_gnullvm=clang++ AR_x86_64_pc_windows_gnullvm=llvm-ar CMAKE_GENERATOR_x86_64_pc_windows_gnullvm="MSYS Makefiles"
-reims_u=`$(cygpath -u '$($reimsSrc.Replace('\','/'))')
-target_u=`$(cygpath -u '$($distTarget.Replace('\','/'))')
-qbuild_u=`$(cygpath -u '$($qemuBuild.Replace('\','/'))')
-pacman -Q > `$(cygpath -u '$($msysPkgList.Replace('\','/'))')
-cd "\$reims_u"
-CARGO_TARGET_DIR="\$target_u" cargo xtask dist --platform vulkan
-pc_u="\$target_u/dist-vulkan/lib/pkgconfig"
-test -f "\$pc_u/reims-vgpu.pc"
-test -x "\$target_u/dist-vulkan/bin/reims-vgpu-compile.exe"
-mkdir -p "\$qbuild_u"
-cd "\$qbuild_u"
-PKG_CONFIG_PATH="\$pc_u\${PKG_CONFIG_PATH:+:\$PKG_CONFIG_PATH}" "\$reims_u/vendor/qemu/configure" \
+export PATH="${cargoBinU}:/clang64/bin:/usr/bin:`$PATH"
+export CC=clang CXX=clang++ AR=llvm-ar CMAKE_GENERATOR='MSYS Makefiles'
+export CC_x86_64_pc_windows_gnullvm=clang
+export CXX_x86_64_pc_windows_gnullvm=clang++
+export AR_x86_64_pc_windows_gnullvm=llvm-ar
+export CMAKE_GENERATOR_x86_64_pc_windows_gnullvm='MSYS Makefiles'
+pacman -Q > '${pkgListU}'
+cd '${reimsU}'
+CARGO_TARGET_DIR='${targetU}' cargo xtask dist --platform vulkan
+pc_u='${targetU}/dist-vulkan/lib/pkgconfig'
+test -f "`$pc_u/reims-vgpu.pc"
+test -x '${targetU}/dist-vulkan/bin/reims-vgpu-compile.exe'
+mkdir -p '${qbuildU}'
+cd '${qbuildU}'
+PKG_CONFIG_PATH="`$pc_u`${PKG_CONFIG_PATH:+:`$PKG_CONFIG_PATH}" '${reimsU}/vendor/qemu/configure' \
   --target-list=x86_64-softmmu --enable-whpx --disable-sdl --enable-gtk --enable-slirp \
   --enable-libusb --disable-guest-agent --bindir=bin --enable-reims-vgpu \
   --disable-docs --disable-tests --disable-werror
 ninja qemu-system-x86_64.exe qemu-img.exe qemu-io.exe
 "@
-
-& $bash -lc $msysCmd
+[IO.File]::WriteAllText($buildScript, ($scriptBody -replace "`r`n", "`n"), [Text.UTF8Encoding]::new($false))
+$buildScriptU = & $bash -lc "cygpath -u '$($buildScript.Replace('\','/'))'"
+& $bash -l $buildScriptU
 if ($LASTEXITCODE -ne 0) { throw 'MSYS2 CLANG64 Golden Gate build failed.' }
 
 $stageDir = Join-Path $work 'package'
