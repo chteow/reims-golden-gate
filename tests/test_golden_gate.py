@@ -15,6 +15,7 @@ sys.path.insert(0, str(TOOLS))
 
 import oc_extract  # noqa: E402
 import ipsw_builder  # noqa: E402
+import ci_package_engine_win  # noqa: E402
 
 
 class GoldenGateTests(unittest.TestCase):
@@ -107,6 +108,46 @@ class GoldenGateTests(unittest.TestCase):
                 with urllib.request.urlopen(post, timeout=10) as resp2:
                     self.assertEqual(resp2.status, 200)
                 self.assertEqual(upload_dest.read_bytes(), b'hello-oc')
+
+    def test_collect_dlls_allows_windows_drv_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sys_dir = tmp / 'System32'
+            sys_dir.mkdir()
+            (sys_dir / 'winspool.drv').write_bytes(b'')
+            (sys_dir / 'kernel32.dll').write_bytes(b'')
+
+            # Minimal PE32+ image importing winspool.drv and kernel32.dll
+            section_rva = 0x1000
+            names = b'winspool.drv\x00kernel32.dll\x00'
+            desc = struct.pack('<IIIII', 0, 0, 0, section_rva + 60, 0)
+            desc += struct.pack('<IIIII', 0, 0, 0, section_rva + 60 + 13, 0)
+            desc += b'\x00' * 20
+            section_data = (desc + names).ljust(0x200, b'\x00')
+
+            pe_off = 0x80
+            opt_size = 0xf0
+            sec_off = pe_off + 24 + opt_size
+            file_off = 0x200
+            buf = bytearray(file_off + len(section_data))
+            buf[0:2] = b'MZ'
+            struct.pack_into('<I', buf, 0x3c, pe_off)
+            buf[pe_off:pe_off + 4] = b'PE\0\0'
+            struct.pack_into('<HH', buf, pe_off + 4, 0x8664, 1)
+            struct.pack_into('<H', buf, pe_off + 20, opt_size)
+            struct.pack_into('<H', buf, pe_off + 24, 0x20b)
+            struct.pack_into('<II', buf, pe_off + 24 + 112 + 8, section_rva, 60)
+            struct.pack_into('<IIII', buf, sec_off + 8, len(section_data), section_rva, len(section_data), file_off)
+            buf[file_off:] = section_data
+
+            pe_path = tmp / 'sample.dll'
+            pe_path.write_bytes(bytes(buf))
+            self.assertEqual(ci_package_engine_win.pe_imports(pe_path), {'winspool.drv', 'kernel32.dll'})
+
+            out_dir = tmp / 'out'
+            out_dir.mkdir()
+            collected = ci_package_engine_win.collect_dlls([pe_path], out_dir, [], sys_dir)
+            self.assertEqual(collected, ['sample.dll'])
 
 
 if __name__ == '__main__':

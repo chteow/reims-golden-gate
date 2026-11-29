@@ -104,5 +104,5 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --title "Golden Gate Engine & Kit ($TAG)" \
-              --notes "Automated Windows Golden Gate QEMU engine (`reims-graphics-pci`), OpenCore 26B131 kext/kc-binder kit, and IPSW macOS assembly bundle. Zero proprietary Apple binaries included."
+              --notes "Automated Windows Golden Gate QEMU engine (reims-graphics-pci), OpenCore 26B131 kext/kc-binder kit, and IPSW macOS assembly bundle. Zero proprietary Apple binaries included."
           fi

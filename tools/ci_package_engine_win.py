@@ -40,7 +40,7 @@ def pe_imports(path: Path) -> set[str]:
     def dll_name(rva: int) -> str:
         start = offset(rva)
         value = data[start:data.index(b'\0', start)].decode('ascii').lower()
-        if not value.endswith('.dll') or any(c in value for c in '/\\:'):
+        if not value.endswith(('.dll', '.drv')) or any(c in value for c in '/\\:'):
             raise ValueError(f'Invalid DLL name: {value}')
         return value
 
@@ -65,8 +65,8 @@ def collect_dlls(seeds: list[Path], destination: Path, search: list[Path], syste
     candidates: dict[str, Path] = {}
     for directory in reversed(search):
         if directory.is_dir():
-            candidates.update({p.name.lower(): p for p in directory.glob('*.dll')})
-    windows = {p.name.lower() for p in system.glob('*.dll')}
+            candidates.update({p.name.lower(): p for pat in ('*.dll', '*.drv') for p in directory.glob(pat)})
+    windows = {p.name.lower() for pat in ('*.dll', '*.drv') for p in system.glob(pat)}
     queue = list(seeds)
     seen: set[str] = set()
     while queue:
