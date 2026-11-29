@@ -1,0 +1,94 @@
+{
+  "schema": 1,
+  "id": "gg-engine-37ac03a0-0b4dff0c-1",
+  "release_repository": "tqmane/reims-golden-gate",
+  "asset": "GoldenGateEngine-win-x64.zip",
+  "kit_asset": "GoldenGateKit-macos.tar.gz",
+  "oc_pack_asset": "GoldenGateOpenCorePack-win.zip",
+  "sources": {
+    "reims": {
+      "repository": "https://github.com/tqmane/reims-vgpu",
+      "branch": "windows-native-tahoe",
+      "commit": "37ac03a06f783cb5b7face2801513031ac4f3b7b"
+    },
+    "qemu": {
+      "repository": "https://github.com/tqmane/qemu-reims-vgpu",
+      "branch": "windows-native-tahoe",
+      "commit": "0b4dff0cd20d3620ac832b7aa0b8fafc59783867"
+    },
+    "metal2vulkan": {
+      "repository": "https://github.com/steelbrain/metal2vulkan",
+      "commit": "0b0ac58eb0f69ed3b37007fbdf3b135a46f90699"
+    },
+    "hao_patcher": {
+      "repository": "https://github.com/lythka/hao-patcher",
+      "commit": "dde50c388e6e87c9dc7d1c97c12ddd36e74bc3fc"
+    },
+    "hao_runtime": {
+      "repository": "https://github.com/lythka/hao-runtime",
+      "commit": "f35218aa420973745f050a55b83fb154fdab2a41"
+    }
+  },
+  "opencore": {
+    "version": "1.0.8",
+    "file": "OpenCore-1.0.8-RELEASE.zip",
+    "url": "https://github.com/acidanthera/OpenCorePkg/releases/download/1.0.8/OpenCore-1.0.8-RELEASE.zip",
+    "sha256": "2011e8b7216ecb2645d97ea710df965947edd406846e92050b9bc4190be6d27b"
+  },
+  "kexts": {
+    "Lilu": {
+      "version": "1.7.2",
+      "file": "Lilu-1.7.2-RELEASE.zip",
+      "url": "https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-RELEASE.zip",
+      "sha256": "53967d7dcfaab01023a33df2e969a89522f13d6654a6a56ac4711b62dabf3ab8"
+    },
+    "RestrictEvents": {
+      "version": "1.1.6",
+      "file": "RestrictEvents-1.1.6-RELEASE.zip",
+      "url": "https://github.com/acidanthera/RestrictEvents/releases/download/1.1.6/RestrictEvents-1.1.6-RELEASE.zip",
+      "sha256": "98170dfae195ddd28b5d95e3f040125a13ca783bcb9bd1e5b8c588e217b14ee6"
+    },
+    "CryptexFixup": {
+      "version": "1.0.5",
+      "file": "CryptexFixup-1.0.5-RELEASE.zip",
+      "url": "https://github.com/acidanthera/CryptexFixup/releases/download/1.0.5/CryptexFixup-1.0.5-RELEASE.zip",
+      "sha256": "25041d94a0fe9a0261caf0ba89b36dfcb21682bf3c697a34bcaddc839576ab30"
+    }
+  },
+  "firmware": {
+    "repository": "https://github.com/qemu/qemu",
+    "commit": "aeec49e8170de7846f476124602cf7acd400c3df",
+    "files": {
+      "edk2-x86_64-code.fd.bz2": "f4d7c29fccb5e1d4d851eaddc41a5c4feec7de96ca7ad9bbf96f4d09838ef973",
+      "edk2-i386-vars.fd.bz2": "83470f9f3b9a200838b2292a65ca5708a109005d65a6422f3fa23cb21c8179b9",
+      "edk2-licenses.txt": "1ddeaed2e7d2e9ecb960bdfc1b8ee45387aff70d056d985d145949af3951657c"
+    }
+  },
+  "seven_zip": {
+    "version": "26.04",
+    "file": "7z2604-x64.exe",
+    "url": "https://github.com/ip7z/7zip/releases/download/26.04/7z2604-x64.exe",
+    "sha256": "d54bf805f9f3704d1e8db2fa3498ae7ef2df0312b40b558e7c71c734430a665d"
+  },
+  "ipsw_tool": {
+    "version": "v3.1.737",
+    "windows": {
+      "file": "ipsw_3.1.737_windows_x86_64.zip",
+      "url": "https://github.com/blacktop/ipsw/releases/download/v3.1.737/ipsw_3.1.737_windows_x86_64.zip",
+      "sha256": "ce5bd6b92786a33cd785dc3136e9943183127364539cbb5ab63d1bec77a7de35"
+    },
+    "macos": {
+      "file": "ipsw_3.1.737_macOS_universal.tar.gz",
+      "url": "https://github.com/blacktop/ipsw/releases/download/v3.1.737/ipsw_3.1.737_macOS_universal.tar.gz",
+      "sha256": "a871dfbd55fef19dd433bb46964460c97fa9eeb4ee7ec8c5c29934209dc79c6e"
+    }
+  },
+  "golden_gate": {
+    "build": "26B131",
+    "darwin_version": "27.2.0",
+    "ipsw_url": "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/UniversalMac_27.2.1_26B131_Restore.ipsw",
+    "donor_build": "25G342",
+    "donor_installer_url": "https://swcdn.apple.com/content/downloads/02/21/142-54128-A_OWMUBNYT6S/xlorkwl2msc8dgn34ayr8dk2jm8xka68z3/InstallAssistant.pkg",
+    "donor_kdk_url": "https://github.com/dortania/KdkSupportPkg/releases/download/25G342/Kernel_Debug_Kit_26.7.3_build_25G342.dmg"
+  }
+}

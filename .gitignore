@@ -1,0 +1,11 @@
+.work/
+artifacts/
+__pycache__/
+*.pyc
+*.qcow2
+*.img
+*.ipsw
+*.dmg
+*.pkg
+*.zip
+*.tar.gz
