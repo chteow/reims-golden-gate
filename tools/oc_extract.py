@@ -171,20 +171,32 @@ def extract_golden_gate_oc_from_disk(
     with tempfile.TemporaryDirectory(prefix='gg-esp-') as td:
         tmp = Path(td)
         esp_img = tmp / 'esp.img'
+        unpacked = tmp / 'esp_files'
+        unpacked.mkdir()
         try:
             esp_info = extract_esp_partition_image(disk_path, qemu_img, esp_img)
             result['found_esp'] = True
             result['esp_partition'] = {k: v for k, v in esp_info.items() if k != 'type_guid_le'}
+            subprocess.run(
+                [str(seven_zip), 'x', '-y', f'-o{unpacked}', str(esp_img), 'EFI/OC'],
+                capture_output=True, text=True, check=False,
+            )
         except Exception as ex:
             result['error'] = str(ex)
-            return result
 
-        unpacked = tmp / 'esp_files'
-        unpacked.mkdir()
-        subprocess.run(
-            [str(seven_zip), 'x', '-y', f'-o{unpacked}', str(esp_img), 'EFI/OC'],
-            capture_output=True, text=True, check=False,
-        )
+        # Fallback: direct FAT/MBR raw OpenCore.img (no GPT table) or sibling OpenCore.img if GPT ESP was empty
+        if not (unpacked / 'EFI' / 'OC').is_dir():
+            for direct_candidate in (disk_path, disk_path.parent / 'OpenCore.img', disk_path.parent.parent / 'firmware' / 'opencore-1.0.8' / 'OpenCore.img'):
+                if direct_candidate.is_file() and direct_candidate.stat().st_size < 1024 * 1024 * 1024:
+                    subprocess.run(
+                        [str(seven_zip), 'x', '-y', f'-o{unpacked}', str(direct_candidate), 'EFI/OC'],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if (unpacked / 'EFI' / 'OC').is_dir():
+                        result['found_esp'] = True
+                        result.pop('error', None)
+                        break
+
         oc_root = unpacked / 'EFI' / 'OC'
         if not oc_root.is_dir():
             return result
