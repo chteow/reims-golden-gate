@@ -60,7 +60,7 @@
     "commit": "aeec49e8170de7846f476124602cf7acd400c3df",
     "files": {
       "edk2-x86_64-code.fd.bz2": "f4d7c29fccb5e1d4d851eaddc41a5c4feec7de96ca7ad9bbf96f4d09838ef973",
-      "edk2-i386-vars.fd.bz2": "83470f9f3b9a200838b2292a65ca5708a109005d65a6422f3fa23cb21c8179b9",
+      "edk2-i386-vars.fd.bz2": "83470f393b9a200838b2292a65ca5708a109005d65a6422f3fa23cb21c8179b9",
       "edk2-licenses.txt": "1ddeaed2e7d2e9ecb960bdfc1b8ee45387aff70d056d985d145949af3951657c"
     }
   },
