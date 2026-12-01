@@ -22,6 +22,7 @@ DARWIN27_PATCH_COMMENTS = (
     'Preserve bootstrap physical-page aliases: code',
     'Preserve bootstrap physical-page aliases: registration',
     'hao: hardened programs keep the dyld environment policy',
+    'Fix getattrlist ENOTTY for HFS+ disk images',
 )
 
 

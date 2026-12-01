@@ -101,6 +101,24 @@ def export_bound_opencore(disk_dev: str, kit_dir: Path, out_tar: Path) -> None:
                             k: (v.hex() if isinstance(v, (bytes, bytearray)) else v)
                             for k, v in item.items()
                         })
+                hfs_comment = 'Fix getattrlist ENOTTY for HFS+ disk images on QEMU (Darwin 27)'
+                if not any(p.get('Comment') == hfs_comment for p in patches):
+                    patches.append({
+                        'Arch': 'x86_64',
+                        'Base': '',
+                        'Comment': hfs_comment,
+                        'Count': 1,
+                        'Enabled': True,
+                        'Find': '48c785b0fcffff000000006641837e72107555488d95b0fcffffbe21412040',
+                        'Identifier': 'kernel',
+                        'Limit': 0,
+                        'Mask': '',
+                        'MinKernel': '27.0.0',
+                        'MaxKernel': '27.99.99',
+                        'Replace': '48c785b0fcffff000000006641837e7210eb55488d95b0fcffffbe21412040',
+                        'ReplaceMask': '',
+                        'Skip': 0,
+                    })
                 (stage / 'kernel-patches.json').write_text(
                     json.dumps({'schema': 1, 'patches': patches}, indent=2) + '\n',
                     encoding='utf-8',

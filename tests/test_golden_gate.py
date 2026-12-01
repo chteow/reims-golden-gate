@@ -59,6 +59,16 @@ class GoldenGateTests(unittest.TestCase):
                     },
                     {
                         'Arch': 'x86_64',
+                        'Comment': 'Fix getattrlist ENOTTY for HFS+ disk images on QEMU (Darwin 27)',
+                        'Enabled': True,
+                        'Find': bytes.fromhex('48c785b0fcffff000000006641837e72107555488d95b0fcffffbe21412040'),
+                        'Replace': bytes.fromhex('48c785b0fcffff000000006641837e7210eb55488d95b0fcffffbe21412040'),
+                        'Identifier': 'kernel',
+                        'MinKernel': '27.0.0',
+                        'MaxKernel': '27.99.99',
+                    },
+                    {
+                        'Arch': 'x86_64',
                         'Comment': 'Unrelated Tahoe patch',
                         'Enabled': True,
                         'Find': b'\x90\x90',
@@ -71,9 +81,10 @@ class GoldenGateTests(unittest.TestCase):
             }
         })
         extracted = oc_extract.extract_kernel_patches_from_plist(plist_bytes)
-        self.assertEqual(len(extracted), 1)
+        self.assertEqual(len(extracted), 2)
         self.assertEqual(extracted[0]['Find'], '48c705')
         self.assertEqual(extracted[0]['Replace'], '50488d')
+        self.assertIn('getattrlist ENOTTY', extracted[1]['Comment'])
 
     def test_validate_ipsw_and_http_range_server(self) -> None:
         with tempfile.TemporaryDirectory() as td:
