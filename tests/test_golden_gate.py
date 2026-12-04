@@ -3,9 +3,11 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import struct
 import tempfile
 import unittest
+from unittest import mock
 import urllib.request
 import zipfile
 
@@ -33,6 +35,79 @@ class GoldenGateTests(unittest.TestCase):
         self.assertEqual(len(pins['third_party_downloads']['python_site_wheels']), 13)
         for kext in ('Lilu', 'RestrictEvents', 'CryptexFixup'):
             self.assertEqual(len(pins['kexts'][kext]['sha256']), 64)
+
+        sha_re = re.compile(r'^[a-f0-9]{64}$')
+        checked = 0
+
+        def walk(obj, path: str) -> None:
+            nonlocal checked
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    sub = f'{path}.{k}' if path else k
+                    if 'sha256' in k.lower() and isinstance(v, str):
+                        self.assertRegex(v, sha_re, f'Invalid SHA-256 at {sub}: {v!r}')
+                        checked += 1
+                    else:
+                        walk(v, sub)
+            elif isinstance(obj, list):
+                for idx, item in enumerate(obj):
+                    walk(item, f'{path}[{idx}]')
+
+        walk(pins, '')
+        for fname, digest in pins['firmware']['files'].items():
+            self.assertRegex(digest, sha_re, f'Invalid firmware SHA-256 for {fname}: {digest!r}')
+            checked += 1
+        self.assertGreaterEqual(checked, 25)
+
+    def test_fetch_apple_recovery_image_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td)
+            seen_requests = []
+
+            class FakeResp:
+                def __init__(self, data: bytes) -> None:
+                    self._data = data
+
+                def read(self) -> bytes:
+                    return self._data
+
+            class FakeOpener:
+                def open(self, req, timeout=30):
+                    seen_requests.append(req)
+                    if isinstance(req, str):
+                        return FakeResp(b'OK')
+                    return FakeResp(
+                        b'AU: https://oscdn.apple.com/BaseSystem.dmg\n'
+                        b'AT: asset-token-dmg\n'
+                        b'CU: https://oscdn.apple.com/BaseSystem.chunklist\n'
+                        b'CT: asset-token-cl\n'
+                    )
+
+            dl_calls = []
+
+            def fake_dl(url, dest, expected_sha256=None, label=None, pct_start=None, pct_end=None, extra_headers=None):
+                dl_calls.append((url, dest, extra_headers))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b'placeholder')
+                return dest
+
+            with mock.patch.object(urllib.request, 'build_opener', return_value=FakeOpener()), \
+                 mock.patch.object(ipsw_builder, 'download_resumable', side_effect=fake_dl), \
+                 mock.patch.object(ipsw_builder, 'verify_chunklist', return_value=None):
+                dmg, cl = ipsw_builder.fetch_apple_recovery_image(cache)
+
+            self.assertEqual(dmg, cache / 'recovery' / 'BaseSystem.dmg')
+            self.assertEqual(cl, cache / 'recovery' / 'BaseSystem.chunklist')
+            post_req = seen_requests[1]
+            body = post_req.data.decode('ascii')
+            self.assertIn('\nos=latest\n', body)
+            self.assertNotIn('&', body)
+            self.assertNotIn('os=default', body)
+            self.assertEqual(len(dl_calls), 2)
+            self.assertEqual(dl_calls[0][0], 'https://oscdn.apple.com/BaseSystem.chunklist')
+            self.assertEqual(dl_calls[0][2], {'User-Agent': 'InternetRecovery/1.0', 'Cookie': 'AssetToken=asset-token-cl'})
+            self.assertEqual(dl_calls[1][0], 'https://oscdn.apple.com/BaseSystem.dmg')
+            self.assertEqual(dl_calls[1][2], {'User-Agent': 'InternetRecovery/1.0', 'Cookie': 'AssetToken=asset-token-dmg'})
 
     def test_parse_gpt_partitions_and_kernel_patches(self) -> None:
         header = bytearray(512)

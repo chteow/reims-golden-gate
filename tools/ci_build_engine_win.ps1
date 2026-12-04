@@ -156,7 +156,9 @@ try {
         @('bin\qemu-io.exe', @('--version'), 'qemu-io'),
         @('bin\7z.exe', @('i'), '7-Zip'),
         @('bin\qemu-system-x86_64.exe', @('-accel', 'help'), 'whpx'),
-        @('bin\qemu-system-x86_64.exe', @('-device', 'help'), 'reims-graphics-pci')
+        @('bin\qemu-system-x86_64.exe', @('-device', 'help'), 'reims-graphics-pci'),
+        @('bin\qemu-system-x86_64.exe', @('-device', 'help'), 'virtio-sound-pci'),
+        @('bin\qemu-system-x86_64.exe', @('-device', 'help'), 'usb-host')
     )) {
         $exe = Join-Path $stageDir $check[0]
         $out = (& $exe @($check[1]) 2>&1) -join "`n"

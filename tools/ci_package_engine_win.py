@@ -136,14 +136,17 @@ def package_engine(args: argparse.Namespace, pins: dict) -> Path:
         args.sevenzip / '7z.dll',
         vulkan_dll,
     ]
-    for va_dll in ('libva.dll', 'libva_win32.dll', 'vaon12_drv_video.dll'):
-        p = clang_bin / va_dll
+    for extra_dll in ('libva.dll', 'libva_win32.dll', 'vaon12_drv_video.dll', 'libusb-1.0.dll'):
+        p = clang_bin / extra_dll
         if p.is_file():
             seeds.append(p)
 
     search = [qemu_build, dist_dir / 'bin', dist_dir / 'lib', args.sevenzip, clang_bin]
     sys32 = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
     collect_dlls(seeds, out / 'bin', search, sys32)
+
+    if not (out / 'bin/libusb-1.0.dll').is_file():
+        raise FileNotFoundError(f'Missing required USB library in packaged engine: {out / "bin/libusb-1.0.dll"}')
 
     # Ensure standard vulkan-1.dll name exists even if clang64 named it libvulkan-1.dll
     if not (out / 'bin/vulkan-1.dll').is_file():

@@ -149,7 +149,7 @@
       {
         "name": "markdown2",
         "url": "https://files.pythonhosted.org/packages/43/af/4b3891eb0a49d6cfd5cbf3e9bf514c943afc2b0f13e2c57cc57cd88ecc21/markdown2-2.5.5-py3-none-any.whl",
-        "sha256": "be798587e09d1f52d2e84d96a649c4b82a2c95747fa26941",
+        "sha256": "be798587e09d1f52d2e4d96a649c4b82a778c75f9929aad52a2c95747fa26941",
         "relpath": "store/packages/pypi/markdown2-2.5.5-py3-none-any.whl"
       },
       {
@@ -185,7 +185,7 @@
       {
         "name": "pyobjc_framework_applescriptobjc",
         "url": "https://files.pythonhosted.org/packages/1a/44/a15a313c94d2e0f1793a71783120d0c1d5cf9d5f8e2a6c3f15f682b63cb1/pyobjc_framework_applescriptobjc-12.2.2-py2.py3-none-any.whl",
-        "sha256": "862e3f31d3c94d2e0f1793a71783120d0c1d5cf9d5f8e2a6c3f15f682b63cb1",
+        "sha256": "862e3f31d3c1a955326b8f7556194ce6a7703246eec93aacc73892d5860df59e",
         "relpath": "store/packages/pypi/pyobjc_framework_applescriptobjc-12.2.2-py2.py3-none-any.whl"
       },
       {

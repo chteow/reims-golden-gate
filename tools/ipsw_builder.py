@@ -86,6 +86,7 @@ def download_resumable(
     label: str | None = None,
     pct_start: int | None = None,
     pct_end: int | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> Path:
     """Download ``url`` to ``dest`` atomically with HTTP Range (206) resume and optional SHA-256 verification."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -96,7 +97,10 @@ def download_resumable(
 
     partial = dest.with_suffix(dest.suffix + '.partial')
     existing = partial.stat().st_size if partial.is_file() else 0
-    headers = {'User-Agent': 'ReimsGoldenGate/1.0'}
+    base_headers = {'User-Agent': 'ReimsGoldenGate/1.0'}
+    if extra_headers:
+        base_headers.update(extra_headers)
+    headers = dict(base_headers)
     if existing > 0:
         headers['Range'] = f'bytes={existing}-'
 
@@ -107,7 +111,7 @@ def download_resumable(
         if err.code == HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE and partial.is_file():
             existing = 0
             partial.unlink()
-            resp = urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'ReimsGoldenGate/1.0'}), timeout=60)
+            resp = urllib.request.urlopen(urllib.request.Request(url, headers=dict(base_headers)), timeout=60)
         else:
             raise
 
@@ -189,7 +193,12 @@ def fetch_apple_recovery_image(cache_dir: Path, product_board_id: str = 'Mac-CFF
     k = secrets.token_hex(32)
     fg = secrets.token_hex(32)
     body = (
-        f'cid={cid}&sn=0000000000000000&bid={product_board_id}&k={k}&fg={fg}&os=default'
+        f'cid={cid}\n'
+        f'sn=0000000000000000\n'
+        f'bid={product_board_id}\n'
+        f'k={k}\n'
+        f'fg={fg}\n'
+        f'os=latest\n'
     ).encode('ascii')
     req = urllib.request.Request(
         'http://osrecovery.apple.com/InstallationPayload/RecoveryImage',
@@ -206,11 +215,22 @@ def fetch_apple_recovery_image(cache_dir: Path, product_board_id: str = 'Mac-CFF
         if ':' in line:
             kk, vv = line.split(':', 1)
             kv[kk.strip()] = vv.strip()
-    if 'AU' not in kv or 'AH' not in kv:
+    if not all(key in kv for key in ('AU', 'AT', 'CU', 'CT')):
         raise RuntimeError(f'Unexpected osrecovery response: {resp_text}')
 
-    download_resumable(kv['AH'], cl_path)
-    download_resumable(kv['AU'], dmg_path, label='Apple BaseSystem.dmg をダウンロード中', pct_start=11, pct_end=18)
+    download_resumable(
+        kv['CU'],
+        cl_path,
+        extra_headers={'User-Agent': 'InternetRecovery/1.0', 'Cookie': f'AssetToken={kv["CT"]}'},
+    )
+    download_resumable(
+        kv['AU'],
+        dmg_path,
+        label='Apple BaseSystem.dmg をダウンロード中',
+        pct_start=11,
+        pct_end=18,
+        extra_headers={'User-Agent': 'InternetRecovery/1.0', 'Cookie': f'AssetToken={kv["AT"]}'},
+    )
     verify_chunklist(dmg_path, cl_path)
     return dmg_path, cl_path
 
@@ -857,22 +877,29 @@ def run_zero_donor_recovery_build(
 
             serial_log = tmp / 'recovery-serial.log'
             scr_ppm = tmp / 'rec-screen.ppm'
+            fw_dir = fw_code.parent
             emit_progress(28, 'ゼロドナー macOS Recovery ビルダーを起動しています…')
             qemu_cmd = [
                 str(qemu_exe),
+                '-L', str(fw_dir),
                 '-accel', 'whpx,hyperv=off',
                 '-machine', 'q35,memory-backend=ram,max-ram-below-4g=1G',
                 '-object', 'memory-backend-ram,id=ram,size=8192M',
                 '-cpu', 'Haswell-noTSX,vendor=GenuineIntel,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,-arat,enforce',
                 '-smp', '4',
+                '-global', 'ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off',
+                '-global', 'ICH9-LPC.disable_s3=1',
+                '-global', 'ICH9-LPC.disable_s4=1',
                 '-device', f'isa-applesmc,osk={APPLE_OSK}',
                 '-drive', f'if=pflash,format=raw,readonly=on,file={fw_code}',
                 '-drive', f'if=pflash,format=raw,file={nvram_vars}',
-                '-device', 'usb-ehci,id=ehci',
-                '-device', 'usb-kbd',
-                '-device', 'usb-tablet',
+                '-smbios', 'type=2',
+                '-device', 'ich9-ahci,id=sata,addr=0x2',
                 '-drive', f'id=recov,if=none,format=raw,readonly=on,file={rec_img}',
-                '-device', 'ide-hd,drive=recov,bootindex=0',
+                '-device', 'ide-hd,bus=sata.2,drive=recov,bootindex=1',
+                '-device', 'qemu-xhci,id=xhci,addr=0x5,p2=8,p3=6,conditional-intr-mapping=on',
+                '-device', 'usb-kbd,id=kbd,bus=xhci.0',
+                '-device', 'usb-tablet,id=tablet,bus=xhci.0',
                 '-drive', f'id=ggwork,if=none,format=qcow2,file={work_qcow2}',
                 '-device', 'nvme,drive=ggwork,serial=GGWORK01',
                 '-drive', f'id=ggtarget,if=none,format=qcow2,file={out_disk}',
@@ -902,10 +929,12 @@ def run_zero_donor_recovery_build(
                     ui_deadline = time.time() + 480
                     ui_ready = False
                     sent_lang_ret = False
+                    screen_w, screen_h = 1280, 800
                     while time.time() < ui_deadline and proc.poll() is None:
                         try:
                             w, h, px = qmp.screendump(scr_ppm)
                             if ppm_has_recovery_menubar(w, h, px):
+                                screen_w, screen_h = w, h
                                 ui_ready = True
                                 break
                             # If stuck on language selector (~bright center box without top bar) >120s, press Return
@@ -919,15 +948,18 @@ def run_zero_donor_recovery_build(
                         raise RuntimeError('macOS Recovery UI did not become ready in time')
 
                     emit_progress(30, 'Recovery Terminal から自動インストーラーを起動しています…')
-                    bootstrap_cmd = f'curl -fsSL http://10.0.2.2:{srv.port}/bootstrap.sh | bash\n'
+                    fetch_cmd = f'curl -fsSL http://10.0.2.2:{srv.port}/bootstrap.sh -o /tmp/b.sh\n'
+                    run_cmd = 'bash /tmp/b.sh\n'
                     for attempt in range(1, 4):
-                        qmp.click_abs(242, 16)
+                        qmp.click_abs(242, 16, width=screen_w, height=screen_h)
                         time.sleep(1.5)
                         qmp.type_text('ter\n', hold_time_ms=35, sleep_sec=0.1)
                         time.sleep(2.5)
-                        qmp.click_abs(320, 260)
+                        qmp.click_abs(screen_w // 2, screen_h // 2, width=screen_w, height=screen_h)
                         time.sleep(0.6)
-                        qmp.type_text(bootstrap_cmd, hold_time_ms=35, sleep_sec=0.06)
+                        qmp.type_text(fetch_cmd, hold_time_ms=35, sleep_sec=0.06)
+                        time.sleep(1.5)
+                        qmp.type_text(run_cmd, hold_time_ms=35, sleep_sec=0.06)
                         if srv.bridge_active.wait(timeout=30):
                             break
                         if attempt == 3:
@@ -1023,17 +1055,24 @@ def run_build(args: argparse.Namespace) -> int:
             emit_progress(30, 'ローカル macOS ビルダー環境を起動しています（元 VM は変更されません）…')
             qemu_cmd = [
                 str(qemu_exe),
+                '-L', str(Path(cfg['firmware_code']).parent),
                 '-accel', 'whpx,hyperv=off',
                 '-machine', 'q35,memory-backend=ram,max-ram-below-4g=1G',
                 '-object', f'memory-backend-ram,id=ram,size={max(8192, int(cfg.get("memory_mib", 8192)))}M',
                 '-cpu', cfg.get('cpu', 'Haswell-noTSX,enforce'),
                 '-smp', str(max(4, int(cfg.get('cpus', 4)))),
+                '-global', 'ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off',
+                '-global', 'ICH9-LPC.disable_s3=1',
+                '-global', 'ICH9-LPC.disable_s4=1',
+                '-device', f'isa-applesmc,osk={APPLE_OSK}',
                 '-drive', f'if=pflash,format=raw,readonly=on,file={cfg["firmware_code"]}',
                 '-drive', f'if=pflash,format=raw,file={nvram_vars}',
+                '-smbios', 'type=2',
+                '-device', 'ich9-ahci,id=sata,addr=0x2',
                 '-drive', f'id=opencore,if=none,format=raw,readonly=on,file={cfg["opencore"]}',
-                '-device', 'ide-hd,drive=opencore,bootindex=0',
+                '-device', 'ide-hd,bus=sata.2,drive=opencore,bootindex=1',
                 '-drive', f'id=donor,if=none,format=qcow2,snapshot=on,file={cfg.get("active_disk") or cfg["base_disk"]}',
-                '-device', 'nvme,drive=donor,serial=DOONOR01',
+                '-device', 'ide-hd,bus=sata.3,drive=donor,rotation_rate=1',
                 '-drive', f'id=ggwork,if=none,format=qcow2,file={work_qcow2}',
                 '-device', 'nvme,drive=ggwork,serial=GGWORK01',
                 '-drive', f'id=ggtarget,if=none,format=qcow2,file={out_disk}',
