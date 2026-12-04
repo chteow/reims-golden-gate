@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ TOOLS = ROOT / 'tools'
 import sys
 sys.path.insert(0, str(TOOLS))
 
+import gpt_fat32  # noqa: E402
 import oc_extract  # noqa: E402
 import ipsw_builder  # noqa: E402
 import ci_package_engine_win  # noqa: E402
@@ -25,6 +27,10 @@ class GoldenGateTests(unittest.TestCase):
         self.assertEqual(pins['release_repository'], 'tqmane/reims-golden-gate')
         self.assertEqual(pins['golden_gate']['build'], '26B131')
         self.assertEqual(pins['golden_gate']['darwin_version'], '27.2.0')
+        self.assertEqual(len(pins['golden_gate']['ipsw_sha256']), 64)
+        self.assertEqual(pins['sources']['hao_runtime']['commit'], '5277488223fffc73a5a88ccdbd0d2121ad4150a2')
+        self.assertIn('third_party_downloads', pins)
+        self.assertEqual(len(pins['third_party_downloads']['python_site_wheels']), 13)
         for kext in ('Lilu', 'RestrictEvents', 'CryptexFixup'):
             self.assertEqual(len(pins['kexts'][kext]['sha256']), 64)
 
@@ -102,12 +108,13 @@ class GoldenGateTests(unittest.TestCase):
             self.assertEqual(meta['product_build'], '26B131')
 
             upload_dest = tmp / 'uploaded.tgz'
+            no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with ipsw_builder.IPSWBridgeServer({'/source.ipsw': ipsw}, upload_dest) as srv:
                 req = urllib.request.Request(
                     f'http://127.0.0.1:{srv.port}/source.ipsw',
                     headers={'Range': 'bytes=0-15'},
                 )
-                with urllib.request.urlopen(req, timeout=10) as resp:
+                with no_proxy_opener.open(req, timeout=10) as resp:
                     self.assertEqual(resp.status, 206)
                     self.assertEqual(len(resp.read()), 16)
 
@@ -116,7 +123,7 @@ class GoldenGateTests(unittest.TestCase):
                     data=b'hello-oc',
                     method='POST',
                 )
-                with urllib.request.urlopen(post, timeout=10) as resp2:
+                with no_proxy_opener.open(post, timeout=10) as resp2:
                     self.assertEqual(resp2.status, 200)
                 self.assertEqual(upload_dest.read_bytes(), b'hello-oc')
 
@@ -159,6 +166,70 @@ class GoldenGateTests(unittest.TestCase):
             out_dir.mkdir()
             collected = ci_package_engine_win.collect_dlls([pe_path], out_dir, [], sys_dir)
             self.assertEqual(collected, ['sample.dll'])
+
+    def test_gpt_fat32_build_and_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            src = tmp / 'esp'
+            (src / 'EFI' / 'BOOT').mkdir(parents=True)
+            (src / 'EFI' / 'BOOT' / 'BOOTx64.efi').write_bytes(b'MZ' + b'\x00' * 4096)
+            (src / 'EFI' / 'BOOT' / '.contentVisibility').write_bytes(b'Disabled')
+            (src / 'com.apple.recovery.boot').mkdir(parents=True)
+            (src / 'com.apple.recovery.boot' / 'BaseSystem.dmg').write_bytes(b'dmg-payload' * 256)
+            img = tmp / 'recovery.img'
+            stats = gpt_fat32.build_gpt_fat32(src, img, volume_label='RECOVERY', min_bytes=64 * 1024 * 1024)
+            self.assertGreaterEqual(stats['data_clusters'], 65536)
+            info = gpt_fat32.verify_gpt_fat32_header(img)
+            self.assertEqual(info['volume_label'], 'RECOVERY')
+            self.assertGreaterEqual(info['part_start'], 2048)
+
+    def test_verify_chunklist_and_bridge_progress_and_sha_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            dmg = tmp / 'BaseSystem.dmg'
+            c1 = b'A' * 1024
+            c2 = b'B' * 512
+            dmg.write_bytes(c1 + c2)
+            cl = tmp / 'BaseSystem.chunklist'
+            header = struct.pack('<4sIBBBxQQQ', b'CNKL', 36, 1, 1, 1, 2, 36, 36 + 72)
+            entries = (
+                struct.pack('<I32s', len(c1), hashlib.sha256(c1).digest()) +
+                struct.pack('<I32s', len(c2), hashlib.sha256(c2).digest())
+            )
+            cl.write_bytes(header + entries)
+            ipsw_builder.verify_chunklist(dmg, cl)
+
+            sha = hashlib.sha256(c1 + c2).hexdigest()
+            upload_dest = tmp / 'up.tgz'
+            no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with ipsw_builder.IPSWBridgeServer({f'/sha256/{sha}': dmg}, upload_dest) as srv:
+                req = urllib.request.Request(
+                    f'http://127.0.0.1:{srv.port}/sha256/{sha}',
+                    headers={'Range': 'bytes=1024-1535'},
+                )
+                with no_proxy_opener.open(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 206)
+                    self.assertEqual(resp.read(), c2)
+
+                prog_req = urllib.request.Request(
+                    f'http://127.0.0.1:{srv.port}/progress',
+                    data=json.dumps({'pct': 55, 'message': 'testing'}).encode('utf-8'),
+                    method='POST',
+                    headers={'Content-Type': 'application/json'},
+                )
+                with no_proxy_opener.open(prog_req, timeout=10) as resp2:
+                    self.assertEqual(resp2.status, 200)
+                self.assertTrue(srv.bridge_active.is_set())
+
+    def test_ppm_menubar_detector(self) -> None:
+        w, h = 800, 600
+        black = bytearray(w * h * 3)
+        self.assertFalse(ipsw_builder.ppm_has_recovery_menubar(w, h, bytes(black)))
+        white_bar = bytearray(w * h * 3)
+        for x in range(80, 600):
+            off = (10 * w + x) * 3
+            white_bar[off:off + 3] = b'\xeb\xeb\xeb'
+        self.assertTrue(ipsw_builder.ppm_has_recovery_menubar(w, h, bytes(white_bar)))
 
 
 if __name__ == '__main__':

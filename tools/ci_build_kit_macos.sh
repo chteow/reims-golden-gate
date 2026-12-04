@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PINS="${PINS_PATH:-$ROOT/manifest/pins.json}"
 OUT_DIR="${OUT_DIR:-$ROOT/artifacts/kit}"
 WORK="${RUNNER_TEMP:-$ROOT/.work}/gg-kit-build"
+BUILD_KERNEL_REPAIRS="${BUILD_KERNEL_REPAIRS:-${CI:-0}}"
 
 rm -rf "$WORK"
 mkdir -p "$WORK" "$OUT_DIR"
@@ -38,6 +39,8 @@ PATCHER_REPO="$(py_get sources.hao_patcher.repository)"
 PATCHER_COMMIT="$(py_get sources.hao_patcher.commit)"
 RUNTIME_REPO="$(py_get sources.hao_runtime.repository)"
 RUNTIME_COMMIT="$(py_get sources.hao_runtime.commit)"
+RUNTIME_PUB_URL="$(py_get sources.hao_runtime.public_archive_url)"
+RUNTIME_PUB_SHA="$(py_get sources.hao_runtime.public_archive_sha256)"
 
 checkout_pinned() {
   local url="$1" commit="$2" dest="$3"
@@ -55,9 +58,10 @@ checkout_pinned "$REIMS_REPO" "$REIMS_COMMIT" "$WORK/reims"
 checkout_pinned "$PATCHER_REPO" "$PATCHER_COMMIT" "$WORK/hao-patcher"
 checkout_pinned "$RUNTIME_REPO" "$RUNTIME_COMMIT" "$WORK/hao-runtime"
 
-echo "==> Building unstamped HaoExec.kext from open-source hao-runtime"
+echo "==> Building HaoExec.kext and hao userspace runtime/tools from hao-runtime@$RUNTIME_COMMIT"
 bash "$WORK/hao-runtime/kext/build.sh" "$WORK/built-kexts" 13.0
 [[ -d "$WORK/built-kexts/HaoExec.kext/Contents/MacOS" ]]
+make -C "$WORK/hao-runtime" B="$WORK/hao-runtime/build-27" HAO_LIBDIR="/usr/lib/hao" all
 
 mkdir -p "$WORK/downloads"
 LILU_URL="$(py_get kexts.Lilu.url)"
@@ -74,6 +78,9 @@ CF_URL="$(py_get kexts.CryptexFixup.url)"
 CF_SHA="$(py_get kexts.CryptexFixup.sha256)"
 CF_FILE="$(py_get kexts.CryptexFixup.file)"
 fetch_checked "$CF_URL" "$CF_SHA" "$WORK/downloads/$CF_FILE"
+
+RUNTIME_PUB_TGZ="$WORK/downloads/hao-runtime-26B131-public.tar.gz"
+fetch_checked "$RUNTIME_PUB_URL" "$RUNTIME_PUB_SHA" "$RUNTIME_PUB_TGZ"
 
 unpack_kext() {
   local zip="$1" name="$2" dest="$3"
@@ -137,12 +144,114 @@ OC_ZIP_NAME="$(py_get oc_pack_asset)"
 (cd "$OC_PACK" && ditto -c -k --norsrc --noextattr "$OC_PACK" "$OUT_DIR/$OC_ZIP_NAME")
 (cd "$OUT_DIR" && shasum -a 256 "$OC_ZIP_NAME" > "$OC_ZIP_NAME.sha256")
 
+echo "==> Building open-source ours artifacts in hao-patcher"
+BUILD_STORE="$WORK/ours-artifacts"
+mkdir -p "$BUILD_STORE" "$WORK/ours-bin"
+python3 -I "$WORK/hao-patcher/tools/display-state-shim/display-state-shim" "$BUILD_STORE/display_state_shim"
+python3 -I "$WORK/hao-patcher/patches/golden-gate-windowserver-filter/make" "$BUILD_STORE/ws"
+python3 -I "$WORK/hao-patcher/patches/golden-gate-corespotlight-compat/make" "$BUILD_STORE/cs"
+python3 - "$WORK/hao-patcher/patches/golden-gate-userspace/src/corewifi" "$BUILD_STORE/corewifi" <<'PY'
+import runpy, sys
+from pathlib import Path
+mod = runpy.run_path(str(Path(sys.argv[1]) / 'make'))
+out = Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)
+mod['build'](out)
+PY
+python3 -I "$WORK/hao-patcher/patches/golden-gate-userspace/src/codeid/make" "$BUILD_STORE/codeid" --hao-runtime "$WORK/hao-runtime"
+python3 -I "$WORK/hao-patcher/pipeline/unpack/pristine-tools/build-fl" "$BUILD_STORE/fl"
+python3 -I "$WORK/hao-patcher/pipeline/unpack/build-tools" ripatch "$BUILD_STORE/ripatch"
+OCLP_UPSTREAM="https://github.com/dortania/OpenCore-Legacy-Patcher"
+python3 -I "$WORK/hao-patcher/pipeline/unpack/build-tools" oclp-source-rebuild "$BUILD_STORE/oclp_source" --upstream "$OCLP_UPSTREAM"
+
+if [[ "$BUILD_KERNEL_REPAIRS" != "0" ]]; then
+  echo "==> Streaming temporary Apple 26B131/25G342 inputs to compile open-source IntelCommpage.kext (deleted before packing)"
+  APPLE_TMP="$WORK/apple-tmp"
+  mkdir -p "$APPLE_TMP"
+  IPSW_URL="$(py_get golden_gate.ipsw_url)"
+  IPSW_SHA="$(py_get golden_gate.ipsw_sha256)"
+  KDK_URL="$(py_get golden_gate.donor_kdk_url)"
+  KDK_SHA="$(py_get golden_gate.donor_kdk_sha256)"
+  IPSW_TOOL_URL="$(py_get ipsw_tool.macos.url)"
+  IPSW_TOOL_SHA="$(py_get ipsw_tool.macos.sha256)"
+  fetch_checked "$IPSW_TOOL_URL" "$IPSW_TOOL_SHA" "$APPLE_TMP/ipsw.tar.gz"
+  tar -xzf "$APPLE_TMP/ipsw.tar.gz" -C "$APPLE_TMP" ipsw
+  export PATH="$APPLE_TMP:$PATH"
+  fetch_checked "$KDK_URL" "$KDK_SHA" "$APPLE_TMP/kdk.dmg"
+  python3 -I "$WORK/hao-patcher/pipeline/unpack/ipsw-stream" \
+    --ipsw "$IPSW_URL" --board j293ap --out "$APPLE_TMP/gg-us" --roles filesystem,rosetta
+  mkdir -p "$APPLE_TMP/mnt-sys" "$APPLE_TMP/mnt-ros" "$APPLE_TMP/mnt-kdk"
+  hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-sys" "$APPLE_TMP/gg-us/filesystem.dmg"
+  hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-ros" "$APPLE_TMP/gg-us/rosetta.dmg"
+  hdiutil attach -readonly -nobrowse -mountpoint "$APPLE_TMP/mnt-kdk" "$APPLE_TMP/kdk.dmg"
+  trap 'hdiutil detach "$APPLE_TMP/mnt-sys" >/dev/null 2>&1 || true; hdiutil detach "$APPLE_TMP/mnt-ros" >/dev/null 2>&1 || true; hdiutil detach "$APPLE_TMP/mnt-kdk" >/dev/null 2>&1 || true' EXIT
+
+  SYS_KERN="$(find "$APPLE_TMP/mnt-sys" -maxdepth 5 -path '*/System/Library/Kernels/kernel' | head -n1)"
+  BOOT_KC="$(find "$APPLE_TMP/mnt-sys" -maxdepth 5 -path '*/System/Library/KernelCollections/BootKernelExtensions.kc' | head -n1)"
+  ROS_DSC="$(find "$APPLE_TMP/mnt-ros" -maxdepth 5 -path '*/dyld_shared_cache_x86_64' | head -n1)"
+  KDK_DIR="$(find "$APPLE_TMP/mnt-kdk" -maxdepth 4 -type d -name '*.kdk' | head -n1)"
+
+  python3 -I "$WORK/hao-patcher/tools/kernel-foundation/make" kdk-donors "$KDK_DIR" "$APPLE_TMP/kdk-donors" --build 25G342
+  python3 -I "$WORK/hao-patcher/tools/kernel-foundation/make" complete-profile \
+    --profile "$WORK/hao-patcher/tools/kernel-fixes/profiles/26B131" \
+    --kernel "$SYS_KERN" --boot-kc "$BOOT_KC" --dyld-cache "$ROS_DSC" \
+    --donor-sandbox "$APPLE_TMP/kdk-donors/Sandbox" \
+    --donor-iosurface "$APPLE_TMP/kdk-donors/IOSurface" \
+    --out "$APPLE_TMP/profile-26B131"
+  python3 -I "$WORK/hao-patcher/tools/kernel-foundation/make" commpage-kext \
+    --profile "$APPLE_TMP/profile-26B131" \
+    --kernel "$SYS_KERN" --boot-kc "$BOOT_KC" --dyld-cache "$ROS_DSC" \
+    --donor-amfi "$APPLE_TMP/kdk-donors/AppleMobileFileIntegrity" \
+    --donor-sandbox "$APPLE_TMP/kdk-donors/Sandbox" \
+    --donor-endpoint "$APPLE_TMP/kdk-donors/EndpointSecurity" \
+    --donor-iosurface "$APPLE_TMP/kdk-donors/IOSurface" \
+    --out "$BUILD_STORE/commpage"
+  python3 -I "$WORK/hao-patcher/tools/kernel-foundation/make" build-repairs \
+    --capture "$APPLE_TMP/profile-26B131/early-vm.json" \
+    --boot-kc "$BOOT_KC" \
+    --commpage-artifact "$BUILD_STORE/commpage" \
+    --output "$BUILD_STORE/kernel_repair_efi"
+  python3 -I "$WORK/hao-patcher/patches/hao-opencore/src/repair_binding.py" profile \
+    --artifact "$BUILD_STORE/kernel_repair_efi" \
+    --boot-kc "$BOOT_KC" \
+    --metadata-kc "$BOOT_KC" \
+    --abi-header "$BUILD_STORE/commpage/build/commpage_abi.hpp" \
+    --output "$BUILD_STORE/kernel_repair_binding" || true
+
+  hdiutil detach "$APPLE_TMP/mnt-sys" || true
+  hdiutil detach "$APPLE_TMP/mnt-ros" || true
+  hdiutil detach "$APPLE_TMP/mnt-kdk" || true
+  trap - EXIT
+  rm -rf "$APPLE_TMP"
+fi
+
 echo "==> Staging GoldenGateKit-macos.tar.gz (zero proprietary Apple files)"
 KIT="$WORK/kit"
-mkdir -p "$KIT/hao-patcher" "$KIT/hao-runtime" "$KIT/reims-graphics/kexts" "$KIT/downloads"
+mkdir -p "$KIT/hao-patcher" "$KIT/hao-runtime" "$KIT/hao-runtime-tools" "$KIT/reims-graphics/kexts" "$KIT/downloads" "$KIT/ours"
 rsync -a --exclude='.git' --exclude='store' "$WORK/hao-patcher/" "$KIT/hao-patcher/"
-rsync -a --exclude='.git' --exclude='build' "$WORK/hao-runtime/" "$KIT/hao-runtime/"
+printf '{"commit": "%s", "source": "%s"}\n' "$PATCHER_COMMIT" "$PATCHER_REPO" > "$KIT/hao-patcher/.hao-source"
+
+rsync -a --exclude='.git' --exclude='build' --exclude='build-27' "$WORK/hao-runtime/" "$KIT/hao-runtime/"
 ditto --norsrc --noextattr --noacl "$WORK/built-kexts/HaoExec.kext" "$KIT/hao-runtime/prebuilt/HaoExec.kext"
+
+# Stage compiled runtime + third-party arm64 app launcher helpers (hao-watch-apps / hao-embed)
+mkdir -p "$KIT/hao-runtime-tools/bin/front" "$KIT/hao-runtime-tools/lib" "$KIT/hao-runtime-tools/tools"
+for f in libhao.dylib libhao_identity.dylib libhao_swift_compat.dylib hao hao-stub; do
+  if [[ -f "$WORK/hao-runtime/build-27/$f" ]]; then
+    cp -p "$WORK/hao-runtime/build-27/$f" "$KIT/hao-runtime-tools/bin/$f"
+  fi
+done
+if [[ -f "$WORK/hao-runtime/build-27/front/stub.o" ]]; then
+  cp -p "$WORK/hao-runtime/build-27/front/stub.o" "$KIT/hao-runtime-tools/bin/front/stub.o"
+  cp -p "$WORK/hao-runtime/build-27/front/stub.o" "$KIT/hao-runtime-tools/bin/stub.o"
+fi
+rsync -a --exclude='__pycache__' "$WORK/hao-runtime/tools/" "$KIT/hao-runtime-tools/tools/"
+
+# Extract sanitized public hao-runtime archive (Apple bytes zeroed) for hao_runtime pipeline row
+mkdir -p "$KIT/ours/hao_runtime_public"
+tar -xzf "$RUNTIME_PUB_TGZ" -C "$KIT/ours/hao_runtime_public" --strip-components=1
+
+cp -R "$BUILD_STORE/"* "$KIT/ours/"
+
 cp "$WORK/reims/firmware/prebuilt/ReimsGraphics.rom" "$KIT/reims-graphics/ReimsGraphics.rom"
 cp "$WORK/reims/guest/prebuilt/set.toml" "$KIT/reims-graphics/set.toml"
 for gk in Graft.kext ReimsGraphics.kext RgfxGate.kext; do
@@ -152,7 +261,7 @@ cp "$WORK/downloads/"*.zip "$KIT/downloads/"
 cp "$PINS" "$KIT/pins.json"
 
 # Guard against accidental Apple payloads
-if find "$KIT" "$OC_PACK" -iname 'apfs.efi' -o -iname '*.ipsw' -o -iname 'BootKernelExtensions*' | grep -q .; then
+if find "$KIT" "$OC_PACK" -iname 'apfs.efi' -o -iname '*.ipsw' -o -iname 'BootKernelExtensions*' -o -iname 'InstallAssistant*' -o -iname '*.dmg' | grep -q .; then
   echo "Refusing to package proprietary Apple files in public release!" >&2
   exit 1
 fi

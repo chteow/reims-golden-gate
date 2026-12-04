@@ -1,38 +1,62 @@
 """Build a macOS 27 Golden Gate VM disk (.qcow2) + bound OpenCore kit from an IPSW.
 
-Runs on Windows without a separate physical Mac by:
-1. Verifying the IPSW ZIP manifest & pins,
-2. Serving the IPSW & GoldenGateKit over a local HTTP Range bridge (127.0.0.1 -> 10.0.2.2 in QEMU),
-3. Booting an existing local Reims macOS VM ephemerally (-snapshot, donor disk unmodified!)
-   with the blank target qcow2 attached over NVMe (`GGTARGET01`),
-4. Executing guest assembly and writing `<disk>.gg-oc/` beside the built `.qcow2`.
+Supports two automatic build paths on Windows with zero physical Mac:
+1. Zero-Donor Recovery Builder (works on a clean-slate Windows PC with NO prior macOS VM):
+   Downloads/verifies Apple BaseSystem.dmg + BaseSystem.chunklist (`osrecovery.apple.com`),
+   builds a GPT + FAT32 Recovery boot image in pure Python (`gpt_fat32`), attaches an
+   ephemeral APFS work disk (`GGWORK01`) + sized blank target (`GGTARGET01`), serves all
+   cached/proxied downloads via an HTTP Range (`HAO_MIRROR`) bridge (`10.0.2.2`),
+   drives Recovery Terminal speed-independently via QMP screendumps until the HTTP bridge
+   takes over, and exports `<disk>.gg-oc/`.
+2. Local Donor VM Builder (fast path when an existing Reims macOS VM with SSH keys exists):
+   Boots the donor VM with `-snapshot` (donor disk untouched) and runs guest assembly over SSH.
 """
 from __future__ import annotations
 
 import argparse
-import functools
 import hashlib
 from http import HTTPStatus
+from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gpt_fat32  # noqa: E402
+
+APPLE_OSK = 'ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc'
 
 
 def emit_progress(pct: int, message: str) -> None:
     print(f'PROGRESS|{pct}|{message}', flush=True)
+
+
+def compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        while True:
+            blk = f.read(1 << 22)
+            if not blk:
+                break
+            h.update(blk)
+    return h.hexdigest()
 
 
 def validate_ipsw(ipsw_path: Path) -> dict:
@@ -55,48 +79,224 @@ def validate_ipsw(ipsw_path: Path) -> dict:
         return meta
 
 
+def download_resumable(
+    url: str,
+    dest: Path,
+    expected_sha256: str | None = None,
+    label: str | None = None,
+    pct_start: int | None = None,
+    pct_end: int | None = None,
+) -> Path:
+    """Download ``url`` to ``dest`` atomically with HTTP Range (206) resume and optional SHA-256 verification."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file():
+        if not expected_sha256 or compute_sha256(dest).lower() == expected_sha256.lower():
+            return dest
+        dest.unlink()
+
+    partial = dest.with_suffix(dest.suffix + '.partial')
+    existing = partial.stat().st_size if partial.is_file() else 0
+    headers = {'User-Agent': 'ReimsGoldenGate/1.0'}
+    if existing > 0:
+        headers['Range'] = f'bytes={existing}-'
+
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        resp = urllib.request.urlopen(req, timeout=60)
+    except urllib.error.HTTPError as err:
+        if err.code == HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE and partial.is_file():
+            existing = 0
+            partial.unlink()
+            resp = urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'ReimsGoldenGate/1.0'}), timeout=60)
+        else:
+            raise
+
+    with resp:
+        is_partial = resp.status == HTTPStatus.PARTIAL_CONTENT and existing > 0
+        total_len = None
+        cr = resp.headers.get('Content-Range', '')
+        if is_partial and '/' in cr:
+            tail = cr.rsplit('/', 1)[1]
+            if tail.isdigit():
+                total_len = int(tail)
+        elif resp.headers.get('Content-Length', '').isdigit():
+            total_len = (existing if is_partial else 0) + int(resp.headers['Content-Length'])
+
+        mode = 'ab' if is_partial else 'wb'
+        downloaded = existing if is_partial else 0
+        last_pct = -1
+        with partial.open(mode) as out:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                if label and pct_start is not None and pct_end is not None and total_len:
+                    cur = pct_start + int((pct_end - pct_start) * min(1.0, downloaded / total_len))
+                    if cur != last_pct:
+                        last_pct = cur
+                        emit_progress(cur, f'{label} ({downloaded // (1 << 20)} / {total_len // (1 << 20)} MiB)')
+
+    if expected_sha256:
+        actual = compute_sha256(partial)
+        if actual.lower() != expected_sha256.lower():
+            partial.unlink(missing_ok=True)
+            raise ValueError(f'SHA256 mismatch for {dest}: {actual} != {expected_sha256}')
+    partial.replace(dest)
+    return dest
+
+
+def verify_chunklist(dmg_path: Path, chunklist_path: Path) -> None:
+    """Verify Apple CNKL chunklist hashes against a BaseSystem.dmg file."""
+    cl = chunklist_path.read_bytes()
+    if len(cl) < 36 or cl[:4] != b'CNKL':
+        raise ValueError(f'Invalid chunklist magic in {chunklist_path}')
+    header_size, file_ver, chunk_method, sig_method = struct.unpack_from('<IBBB', cl, 4)
+    chunk_count, chunk_offset, sig_offset = struct.unpack_from('<QQQ', cl, 12)
+    if header_size != 36 or file_ver != 1 or chunk_method != 1:
+        raise ValueError(f'Unsupported CNKL header in {chunklist_path}')
+    pos = chunk_offset
+    with dmg_path.open('rb') as f:
+        for idx in range(int(chunk_count)):
+            if pos + 36 > len(cl):
+                raise ValueError(f'Truncated chunklist entry {idx}')
+            chunk_size, expected_sha = struct.unpack_from('<I32s', cl, pos)
+            pos += 36
+            data = f.read(chunk_size)
+            if len(data) != chunk_size:
+                raise ValueError(f'Truncated DMG at chunk {idx}')
+            if hashlib.sha256(data).digest() != expected_sha:
+                raise ValueError(f'BaseSystem.dmg chunk {idx} failed CNKL SHA-256 verification')
+
+
+def fetch_apple_recovery_image(cache_dir: Path, product_board_id: str = 'Mac-CFF7D910A743CAAF') -> tuple[Path, Path]:
+    """Ensure verified Apple BaseSystem.dmg and BaseSystem.chunklist exist in ``cache_dir/recovery``."""
+    rec_dir = cache_dir / 'recovery'
+    dmg_path = rec_dir / 'BaseSystem.dmg'
+    cl_path = rec_dir / 'BaseSystem.chunklist'
+    if dmg_path.is_file() and cl_path.is_file():
+        verify_chunklist(dmg_path, cl_path)
+        return dmg_path, cl_path
+
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    emit_progress(10, 'Apple リカバリイメージ情報を取得しています (osrecovery.apple.com)…')
+    cj = CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    opener.open('http://osrecovery.apple.com/', timeout=30).read()
+
+    cid = secrets.token_hex(8).upper()
+    k = secrets.token_hex(32)
+    fg = secrets.token_hex(32)
+    body = (
+        f'cid={cid}&sn=0000000000000000&bid={product_board_id}&k={k}&fg={fg}&os=default'
+    ).encode('ascii')
+    req = urllib.request.Request(
+        'http://osrecovery.apple.com/InstallationPayload/RecoveryImage',
+        data=body,
+        headers={
+            'User-Agent': 'InternetRecovery/1.0',
+            'Content-Type': 'text/plain',
+        },
+        method='POST',
+    )
+    resp_text = opener.open(req, timeout=30).read().decode('utf-8')
+    kv: dict[str, str] = {}
+    for line in resp_text.splitlines():
+        if ':' in line:
+            kk, vv = line.split(':', 1)
+            kv[kk.strip()] = vv.strip()
+    if 'AU' not in kv or 'AH' not in kv:
+        raise RuntimeError(f'Unexpected osrecovery response: {resp_text}')
+
+    download_resumable(kv['AH'], cl_path)
+    download_resumable(kv['AU'], dmg_path, label='Apple BaseSystem.dmg をダウンロード中', pct_start=11, pct_end=18)
+    verify_chunklist(dmg_path, cl_path)
+    return dmg_path, cl_path
+
+
 class RangeBridgeHandler(BaseHTTPRequestHandler):
-    server_version = 'ReimsGoldenGateBridge/1.0'
+    server_version = 'ReimsGoldenGateBridge/2.0'
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         pass
 
     def do_HEAD(self) -> None:
-        self._serve_file(send_body=False)
+        self._serve(send_body=False)
 
     def do_GET(self) -> None:
-        self._serve_file(send_body=True)
+        self._serve(send_body=True)
 
     def do_POST(self) -> None:
-        if self.path != '/upload-oc':
+        path = urllib.parse.urlsplit(self.path).path
+        length = int(self.headers.get('Content-Length') or '0')
+        data = self.rfile.read(length) if length > 0 else b''
+
+        if path == '/progress':
+            ev = getattr(self.server, 'bridge_active', None)
+            if ev is not None:
+                ev.set()
+            try:
+                obj = json.loads(data.decode('utf-8'))
+                emit_progress(int(obj.get('pct', 50)), str(obj.get('message', '')))
+            except Exception:
+                pass
+            self.send_response(HTTPStatus.OK)
+            self.end_headers()
+            self.wfile.write(b'OK\n')
+            return
+
+        if path != '/upload-oc':
             self.send_error(HTTPStatus.NOT_FOUND)
             return
-        length = int(self.headers.get('Content-Length', '0'))
-        if length <= 0 or length > 256 * 1024 * 1024:
-            self.send_error(HTTPStatus.BAD_REQUEST)
-            return
-        payload = self.rfile.read(length)
         dest: Path = self.server.upload_dest  # type: ignore[attr-defined]
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(payload)
-        self.server.upload_received.set()  # type: ignore[attr-defined]
+        part = dest.with_suffix('.part')
+        part.write_bytes(data)
+        part.replace(dest)
         self.send_response(HTTPStatus.OK)
         self.end_headers()
+        self.wfile.write(b'OK\n')
+        self.server.upload_received.set()  # type: ignore[attr-defined]
 
-    def _serve_file(self, send_body: bool) -> None:
+    def _serve(self, send_body: bool) -> None:
+        req_path = urllib.parse.urlsplit(self.path).path
         routes: dict[str, Path] = self.server.routes  # type: ignore[attr-defined]
-        path = routes.get(self.path.split('?', 1)[0])
-        if path is None or not path.is_file():
+        mem_routes: dict[str, bytes] = getattr(self.server, 'memory_routes', {})
+        proxy_map: dict[str, str] = getattr(self.server, 'proxy_sha_map', {})
+
+        if req_path in mem_routes:
+            blob = mem_routes[req_path]
+            self.send_response(HTTPStatus.OK)
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('Content-Length', str(len(blob)))
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.end_headers()
+            if send_body:
+                self.wfile.write(blob)
+            return
+
+        if req_path not in routes:
+            if req_path.startswith('/sha256/'):
+                sha_hex = req_path.split('/sha256/', 1)[1].lower()
+                if sha_hex in proxy_map:
+                    self._proxy_upstream(proxy_map[sha_hex], send_body)
+                    return
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+
+        path = routes[req_path]
+        if not path.is_file():
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         size = path.stat().st_size
         start = 0
         end = size - 1
         status = HTTPStatus.OK
-        rng = self.headers.get('Range')
-        if rng:
-            m = re.match(r'bytes=(\d*)-(\d*)', rng.strip())
-            if m:
+        range_hdr = self.headers.get('Range')
+        if range_hdr:
+            m = re.match(r'^bytes=(\d*)-(\d*)$', range_hdr.strip())
+            if m and size > 0:
                 s_str, e_str = m.groups()
                 if s_str:
                     start = int(s_str)
@@ -129,15 +329,58 @@ class RangeBridgeHandler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
 
+    def _proxy_upstream(self, url: str, send_body: bool) -> None:
+        hdrs = {'User-Agent': 'ReimsGoldenGate/2.0'}
+        if 'Range' in self.headers:
+            hdrs['Range'] = self.headers['Range']
+        req = urllib.request.Request(url, headers=hdrs, method='GET' if send_body else 'HEAD')
+        try:
+            with urllib.request.urlopen(req, timeout=60) as up:
+                self.send_response(up.status)
+                for h in ('Content-Length', 'Content-Range', 'Accept-Ranges', 'Content-Type'):
+                    v = up.headers.get(h)
+                    if v:
+                        self.send_header(h, v)
+                if not up.headers.get('Accept-Ranges'):
+                    self.send_header('Accept-Ranges', 'bytes')
+                self.end_headers()
+                if send_body:
+                    while True:
+                        blk = up.read(1 << 20)
+                        if not blk:
+                            break
+                        self.wfile.write(blk)
+        except urllib.error.HTTPError as err:
+            self.send_error(err.code, str(err.reason))
+        except Exception as err:
+            self.send_error(HTTPStatus.BAD_GATEWAY, str(err))
+
 
 class IPSWBridgeServer:
-    def __init__(self, routes: dict[str, Path], upload_dest: Path):
+    def __init__(
+        self,
+        routes: dict[str, Path],
+        upload_dest: Path,
+        memory_routes: dict[str, bytes] | None = None,
+        proxy_sha_map: dict[str, str] | None = None,
+    ):
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), RangeBridgeHandler)
         self.httpd.routes = routes  # type: ignore[attr-defined]
+        self.httpd.memory_routes = memory_routes or {}  # type: ignore[attr-defined]
+        self.httpd.proxy_sha_map = proxy_sha_map or {}  # type: ignore[attr-defined]
         self.httpd.upload_dest = upload_dest  # type: ignore[attr-defined]
         self.httpd.upload_received = threading.Event()  # type: ignore[attr-defined]
+        self.httpd.bridge_active = threading.Event()  # type: ignore[attr-defined]
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def bridge_active(self) -> threading.Event:
+        return self.httpd.bridge_active  # type: ignore[attr-defined]
+
+    @property
+    def upload_received(self) -> threading.Event:
+        return self.httpd.upload_received  # type: ignore[attr-defined]
 
     def __enter__(self) -> 'IPSWBridgeServer':
         self.thread.start()
@@ -146,6 +389,276 @@ class IPSWBridgeServer:
     def __exit__(self, *args) -> None:
         self.httpd.shutdown()
         self.httpd.server_close()
+
+
+class QmpClient:
+    """Minimal synchronous TCP QMP helper for headless QEMU UI automation & screendumps."""
+
+    def __init__(self, host: str, port: int, timeout: float = 15.0) -> None:
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        self.buf = b''
+        _ = self._read_msg()
+        self.cmd('qmp_capabilities')
+
+    def _read_msg(self) -> dict:
+        while True:
+            while b'\n' in self.buf:
+                line, self.buf = self.buf.split(b'\n', 1)
+                if line.strip():
+                    return json.loads(line.decode('utf-8'))
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError('QMP socket closed')
+            self.buf += chunk
+
+    def cmd(self, execute: str, arguments: dict | None = None) -> dict:
+        payload = {'execute': execute}
+        if arguments:
+            payload['arguments'] = arguments
+        self.sock.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+        while True:
+            msg = self._read_msg()
+            if 'event' in msg:
+                continue
+            if 'error' in msg:
+                raise RuntimeError(f'QMP {execute} failed: {msg["error"]}')
+            return msg.get('return', {})
+
+    def screendump(self, ppm_path: Path) -> tuple[int, int, bytes]:
+        self.cmd('screendump', {'filename': str(ppm_path)})
+        raw = ppm_path.read_bytes()
+        if not raw.startswith(b'P6'):
+            raise ValueError('Expected P6 PPM screendump')
+        # Parse header skipping comments
+        idx = 2
+        tokens: list[bytes] = []
+        while len(tokens) < 3:
+            while idx < len(raw) and raw[idx] in b' \t\r\n':
+                idx += 1
+            if raw[idx : idx + 1] == b'#':
+                while idx < len(raw) and raw[idx] != 10:
+                    idx += 1
+                continue
+            start = idx
+            while idx < len(raw) and raw[idx] not in b' \t\r\n':
+                idx += 1
+            tokens.append(raw[start:idx])
+        idx += 1  # single whitespace byte before pixel data
+        w, h, _maxv = int(tokens[0]), int(tokens[1]), int(tokens[2])
+        return w, h, raw[idx:]
+
+    def click_abs(self, x: int, y: int, width: int = 1024, height: int = 768) -> None:
+        qx = int(x * 32767 / max(1, width - 1))
+        qy = int(y * 32767 / max(1, height - 1))
+        self.cmd('input-send-event', {'events': [
+            {'type': 'abs', 'data': {'axis': 'x', 'value': qx}},
+            {'type': 'abs', 'data': {'axis': 'y', 'value': qy}},
+        ]})
+        time.sleep(0.05)
+        self.cmd('input-send-event', {'events': [
+            {'type': 'btn', 'data': {'button': 'left', 'down': True}},
+        ]})
+        time.sleep(0.06)
+        self.cmd('input-send-event', {'events': [
+            {'type': 'btn', 'data': {'button': 'left', 'down': False}},
+        ]})
+
+    def send_key(self, qcodes: list[str], hold_time_ms: int = 35) -> None:
+        keys = [{'type': 'qcode', 'data': {'qcode': q}} for q in qcodes]
+        self.cmd('send-key', {'keys': keys, 'hold-time': hold_time_ms})
+
+    def type_text(self, text: str, hold_time_ms: int = 35, sleep_sec: float = 0.08) -> None:
+        shift_map = {
+            ':': 'semicolon', '/': 'slash', '.': 'dot', '-': 'minus', '_': 'minus',
+            '|': 'backslash', '~': 'grave_accent', '+': 'equal', '&': '7',
+        }
+        needs_shift = set(':_|+&~')
+        char_map = {
+            ' ': 'spc', '\n': 'ret', '/': 'slash', '.': 'dot', '-': 'minus',
+            '=': 'equal', ';': 'semicolon', '\\': 'backslash', '`': 'grave_accent',
+        }
+        for ch in text:
+            if 'A' <= ch <= 'Z':
+                self.send_key(['shift', ch.lower()], hold_time_ms=hold_time_ms)
+            elif 'a' <= ch <= 'z' or '0' <= ch <= '9':
+                self.send_key([ch], hold_time_ms=hold_time_ms)
+            elif ch in needs_shift:
+                self.send_key(['shift', shift_map[ch]], hold_time_ms=hold_time_ms)
+            elif ch in char_map:
+                self.send_key([char_map[ch]], hold_time_ms=hold_time_ms)
+            else:
+                raise ValueError(f'Unsupported character for QMP typing: {ch!r}')
+            time.sleep(sleep_sec)
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def ppm_has_recovery_menubar(w: int, h: int, pixels: bytes) -> bool:
+    """Detect macOS Recovery or Setup Assistant GUI by bright top bar & dark wallpaper contrast."""
+    if len(pixels) < w * h * 3 or w < 640 or h < 480:
+        return False
+    # Check horizontal strip at y=10 (menu bar) vs center region
+    bar_sum = 0
+    samples = 0
+    for x in range(80, min(w - 80, 600), 16):
+        off = (10 * w + x) * 3
+        bar_sum += (pixels[off] + pixels[off + 1] + pixels[off + 2]) // 3
+        samples += 1
+    avg_bar = bar_sum / max(1, samples)
+    return avg_bar > 150
+
+
+def build_bootstrap_sh(bridge_port: int, python_sha: str, target_serial: str, work_serial: str) -> bytes:
+    """Generate the small Recovery shell bootstrapper that unlocks Python 3.12 and invokes guest_assemble_driver.py."""
+    script = f"""#!/bin/bash
+set -euo pipefail
+BRIDGE="http://10.0.2.2:{bridge_port}"
+WORK_DEV="$(diskutil list physical | awk '/{work_serial}/{{print $1}}' || true)"
+if [ -z "$WORK_DEV" ]; then
+  for d in $(diskutil list -plist physical | plutil -convert xml1 -o - - | grep -oE 'disk[0-9]+' | sort -u); do
+    if diskutil info "$d" | grep -qiE '{work_serial}|External|Virtual'; then
+      if ! diskutil info "$d" | grep -qi '{target_serial}'; then
+        WORK_DEV="$d"
+      fi
+    fi
+  done
+fi
+if [ -n "$WORK_DEV" ] && [ ! -d /Volumes/GGWORK ]; then
+  diskutil eraseDisk APFS GGWORK "/dev/$WORK_DEV"
+fi
+ROOT="/Volumes/GGWORK"
+[ -d "$ROOT" ] || ROOT="/private/var/tmp/gg-boot"
+mkdir -p "$ROOT/bootpy"
+curl -fsSL "$BRIDGE/sha256/{python_sha}" -o "$ROOT/py.tar.gz"
+tar -xzf "$ROOT/py.tar.gz" -C "$ROOT/bootpy" --strip-components=1
+
+# Weaken libpanel / libncurses / libedit so CPython 3.12 runs under NetBoot BaseSystem.dmg
+/usr/bin/perl -e '
+for my $f (@ARGV) {{
+  open my $fh, "+<:raw", $f or die "open $f: $!";
+  local $/; my $d = <$fh>;
+  substr($d, 0, 4) eq "\\xcf\\xfa\\xed\\xfe" or next;
+  my $nc = unpack("V", substr($d, 16, 4));
+  my $off = 32;
+  my $ch = 0;
+  for (1..$nc) {{
+    my ($cmd, $sz) = unpack("VV", substr($d, $off, 8));
+    if ($cmd == 0x0c) {{
+      my $no = unpack("V", substr($d, $off + 8, 4));
+      my $name = (split(/\\0/, substr($d, $off + $no, $sz - $no)))[0];
+      if ($name =~ /libedit|libncurses|libpanel/) {{
+        substr($d, $off, 4, pack("V", 0x80000018));
+        $ch++;
+      }}
+    }}
+    $off += $sz;
+  }}
+  if ($ch) {{
+    seek($fh, 0, 0); print $fh $d; truncate($fh, length($d));
+  }}
+  close $fh;
+}}
+' "$ROOT/bootpy/bin/python3.12" "$ROOT/bootpy/lib/libpython3.12.dylib" || true
+/usr/bin/codesign -f -s - "$ROOT/bootpy/bin/python3.12" "$ROOT/bootpy/lib/libpython3.12.dylib" || true
+
+curl -fsSL "$BRIDGE/guest_assemble_driver.py" -o "$ROOT/gg_drv.py"
+exec "$ROOT/bootpy/bin/python3.12" -X utf8 "$ROOT/gg_drv.py" \\
+  --bridge-url "$BRIDGE" \\
+  --target-serial "{target_serial}" \\
+  --work-serial "{work_serial}"
+"""
+    return script.encode('utf-8')
+
+
+def prepare_recovery_boot_image(pins: dict, cache_dir: Path, work_dir: Path) -> Path:
+    """Download/verify OpenCore + BaseSystem and emit a pure-Python GPT+FAT32 Recovery boot image."""
+    dmg_path, cl_path = fetch_apple_recovery_image(cache_dir)
+
+    oc_info = pins['opencore']
+    oc_zip = download_resumable(oc_info['url'], cache_dir / 'sha256' / oc_info['sha256'], oc_info['sha256'])
+    hfs_info = pins['third_party_downloads']['ocbinarydata_hfsplus']
+    hfs_efi = download_resumable(hfs_info['url'], cache_dir / 'sha256' / hfs_info['sha256'], hfs_info['sha256'])
+    lilu_info = pins['kexts']['Lilu']
+    lilu_zip = download_resumable(lilu_info['url'], cache_dir / 'sha256' / lilu_info['sha256'], lilu_info['sha256'])
+    vsmc_info = pins['third_party_downloads']['virtualsmc_1_3_8']
+    vsmc_zip = download_resumable(vsmc_info['url'], cache_dir / 'sha256' / vsmc_info['sha256'], vsmc_info['sha256'])
+
+    stage = work_dir / 'recovery-esp-src'
+    if stage.exists():
+        shutil.rmtree(stage)
+    (stage / 'EFI' / 'BOOT').mkdir(parents=True)
+    (stage / 'EFI' / 'OC' / 'Drivers').mkdir(parents=True)
+    (stage / 'EFI' / 'OC' / 'Kexts').mkdir(parents=True)
+    (stage / 'com.apple.recovery.boot').mkdir(parents=True)
+
+    with zipfile.ZipFile(oc_zip, 'r') as zf:
+        for src, dst in (
+            ('X64/EFI/BOOT/BOOTx64.efi', stage / 'EFI/BOOT/BOOTx64.efi'),
+            ('X64/EFI/OC/OpenCore.efi', stage / 'EFI/OC/OpenCore.efi'),
+            ('X64/EFI/OC/Drivers/OpenRuntime.efi', stage / 'EFI/OC/Drivers/OpenRuntime.efi'),
+        ):
+            dst.write_bytes(zf.read(src))
+        # Read sample plist to preserve schema keys cleanly
+        sample_plist = plistlib.loads(zf.read('X64/Docs/SampleCustom.plist'))
+    (stage / 'EFI/BOOT/.contentVisibility').write_bytes(b'Disabled')
+    shutil.copy2(hfs_efi, stage / 'EFI/OC/Drivers/HfsPlus.efi')
+
+    def extract_kext_from_zip(zpath: Path, name: str) -> None:
+        with zipfile.ZipFile(zpath, 'r') as zf:
+            prefix = next((n.split(f'{name}.kext/')[0] + f'{name}.kext/' for n in zf.namelist() if f'{name}.kext/Contents/' in n), None)
+            if not prefix:
+                raise FileNotFoundError(f'{name}.kext missing in {zpath}')
+            for member in zf.infolist():
+                if member.filename.startswith(prefix) and not member.is_dir():
+                    rel = member.filename[len(prefix):]
+                    out_p = stage / 'EFI/OC/Kexts' / f'{name}.kext' / rel
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    out_p.write_bytes(zf.read(member.filename))
+
+    extract_kext_from_zip(lilu_zip, 'Lilu')
+    extract_kext_from_zip(vsmc_zip, 'VirtualSMC')
+
+    # Configure clean auto-booting OpenCore config.plist for BaseSystem Recovery
+    cfg = sample_plist
+    cfg.setdefault('Booter', {}).setdefault('Quirks', {})['ResizeAppleGpuBars'] = -1
+    cfg['Kernel']['Add'] = [
+        {
+            'Arch': 'x86_64', 'BundlePath': 'Lilu.kext', 'Comment': 'Lilu', 'Enabled': True,
+            'ExecutablePath': 'Contents/MacOS/Lilu', 'MaxKernel': '', 'MinKernel': '', 'PlistPath': 'Contents/Info.plist',
+        },
+        {
+            'Arch': 'x86_64', 'BundlePath': 'VirtualSMC.kext', 'Comment': 'VirtualSMC', 'Enabled': True,
+            'ExecutablePath': 'Contents/MacOS/VirtualSMC', 'MaxKernel': '', 'MinKernel': '', 'PlistPath': 'Contents/Info.plist',
+        },
+    ]
+    cfg['Kernel'].setdefault('Quirks', {})['DisableIoMapper'] = True
+    cfg['Kernel']['Quirks']['XhciPortLimit'] = True
+    cfg['Misc']['Boot'].update({'ShowPicker': False, 'Timeout': 0, 'HideAuxiliary': False, 'PollAppleHotKeys': True, 'PickerMode': 'Builtin'})
+    cfg['Misc']['Debug'].update({'AppleDebug': False, 'ApplePanic': True, 'DisableWatchDog': True, 'Target': 0})
+    cfg['Misc']['Security'].update({'AllowSetDefault': True, 'DmgLoading': 'Any', 'ScanPolicy': 0, 'SecureBootModel': 'Disabled', 'Vault': 'Optional'})
+    nvram_add = cfg['NVRAM'].setdefault('Add', {}).setdefault('7C436110-AB2A-4BBB-A880-FE41995C9F82', {})
+    nvram_add['boot-args'] = '-no_compat_check amfi_get_out_of_my_way=1 -v'
+    nvram_add['csr-active-config'] = b'\x03\x00\x00\x00'
+    cfg['PlatformInfo']['Generic'].update({'SystemProductName': 'iMac20,1', 'AdviseFeatures': True, 'MaxBIOSVersion': True})
+    cfg['UEFI']['APFS'].update({'EnableJumpstart': True, 'HideVerbose': True, 'MinDate': 0, 'MinVersion': 0})
+    cfg['UEFI']['Drivers'] = [
+        {'Arguments': '', 'Comment': '', 'Enabled': True, 'LoadEarly': False, 'Path': 'OpenRuntime.efi'},
+        {'Arguments': '', 'Comment': '', 'Enabled': True, 'LoadEarly': False, 'Path': 'HfsPlus.efi'},
+    ]
+    cfg['UEFI']['Quirks'].update({'ReleaseUsbOwnership': True, 'UnblockFsConnect': False})
+    (stage / 'EFI/OC/config.plist').write_bytes(plistlib.dumps(cfg, sort_keys=False))
+
+    shutil.copy2(dmg_path, stage / 'com.apple.recovery.boot/BaseSystem.dmg')
+    shutil.copy2(cl_path, stage / 'com.apple.recovery.boot/BaseSystem.chunklist')
+
+    img_path = work_dir / 'recovery-boot.img'
+    gpt_fat32.build_gpt_fat32(stage, img_path, volume_label='RECOVERY', min_bytes=64 * 1024 * 1024)
+    return img_path
 
 
 def discover_donor_vm(explicit_dir: Path | None) -> dict | None:
@@ -187,20 +700,19 @@ def discover_donor_vm(explicit_dir: Path | None) -> dict | None:
                 key_p = vm_dir / 'state' / 'id_ed25519'
             disk = cfg.get('active_disk') or cfg.get('base_disk')
             qemu = cfg.get('qemu_executable') or default_qemu
-            if disk and Path(disk).is_file():
+            if disk and Path(disk).is_file() and key_p.is_file():
                 is_gg = str(cfg.get('rom', '')).lower().endswith('reimsgraphics.rom')
                 discovered.append((is_gg, {
                     'vm_dir': str(vm_dir),
                     'config': cfg,
                     'guest': guest,
-                    'key': str(key_p) if key_p.is_file() else '',
+                    'key': str(key_p),
                     'qemu': qemu,
                 }))
         except Exception:
             continue
     if not discovered:
         return None
-    # Prefer standard Tahoe/non-Golden-Gate donor VM first.
     discovered.sort(key=lambda item: item[0])
     return discovered[0][1]
 
@@ -208,23 +720,22 @@ def discover_donor_vm(explicit_dir: Path | None) -> dict | None:
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
+        return int(s.getsockname()[1])
 
 
 def ensure_kit_downloaded(pins: dict, cache_dir: Path) -> Path:
-    kit_name = pins['kit_asset']
     repo = pins['release_repository']
-    tag = pins['id']
-    url = f'https://github.com/{repo}/releases/download/{tag}/{kit_name}'
-    dest = cache_dir / kit_name
+    asset = pins['kit_asset']
+    dest = cache_dir / asset
     if dest.is_file():
         return dest
-    emit_progress(10, f'{kit_name} をダウンロードしています…')
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    part = dest.with_suffix('.part')
-    urllib.request.urlretrieve(url, part)
-    shutil.move(part, dest)
-    return dest
+    emit_progress(15, f'{repo} から GoldenGateKit をダウンロードしています…')
+    url = f'https://github.com/{repo}/releases/latest/download/{asset}'
+    try:
+        download_resumable(url, dest, label='GoldenGateKit', pct_start=15, pct_end=19)
+        return dest
+    except urllib.error.HTTPError as err:
+        raise RuntimeError(f'GoldenGateKit download failed ({err}) from {url}') from err
 
 
 def unpack_oc_bundle(upload_tgz: Path, out_oc_dir: Path) -> None:
@@ -235,17 +746,222 @@ def unpack_oc_bundle(upload_tgz: Path, out_oc_dir: Path) -> None:
         tf.extractall(out_oc_dir, filter='data')
 
 
+def resolve_qemu_tools(args: argparse.Namespace, donor: dict | None) -> tuple[Path, Path]:
+    if args.qemu_exe:
+        qemu_exe = Path(args.qemu_exe)
+    elif donor and (donor.get('qemu') or donor['config'].get('qemu_executable')):
+        qemu_exe = Path(donor.get('qemu') or donor['config'].get('qemu_executable'))
+    else:
+        raise FileNotFoundError('QEMU executable not specified (--qemu-exe)')
+    qemu_img = Path(args.qemu_img) if args.qemu_img else (qemu_exe.parent / 'qemu-img.exe')
+    if not qemu_exe.is_file() or not qemu_img.is_file():
+        raise FileNotFoundError(f'QEMU binaries missing: {qemu_exe} / {qemu_img}')
+    return qemu_exe, qemu_img
+
+
+def resolve_ovmf_firmware(qemu_exe: Path, cache_dir: Path, pins: dict) -> tuple[Path, Path]:
+    """Locate OVMF code/vars in engine tree or cache."""
+    candidates = [
+        (qemu_exe.parent.parent / 'share' / 'qemu' / 'edk2-x86_64-code.fd', qemu_exe.parent.parent / 'share' / 'qemu' / 'edk2-i386-vars.fd'),
+        (qemu_exe.parent.parent / 'share' / 'edk2-x86_64-code.fd', qemu_exe.parent.parent / 'share' / 'edk2-i386-vars.fd'),
+        (qemu_exe.parent / 'share' / 'qemu' / 'edk2-x86_64-code.fd', qemu_exe.parent / 'share' / 'qemu' / 'edk2-i386-vars.fd'),
+        (qemu_exe.parent / 'share' / 'edk2-x86_64-code.fd', qemu_exe.parent / 'share' / 'edk2-i386-vars.fd'),
+        (qemu_exe.parent.parent / 'firmware' / 'edk2-x86_64-code.fd', qemu_exe.parent.parent / 'firmware' / 'edk2-i386-vars.fd'),
+        (qemu_exe.parent.parent / 'firmware' / 'OVMF_CODE.fd', qemu_exe.parent.parent / 'firmware' / 'OVMF_VARS.fd'),
+    ]
+    for code, vars_f in candidates:
+        if code.is_file() and vars_f.is_file():
+            return code, vars_f
+    raise FileNotFoundError(f'Could not find OVMF edk2 firmware beside {qemu_exe}')
+
+
+def stage_host_mirror_assets(pins: dict, cache_dir: Path) -> tuple[dict[str, Path], dict[str, str]]:
+    """Cache small/medium third-party packages locally and map large Apple URLs for transparent Range proxying."""
+    sha_routes: dict[str, Path] = {}
+    proxy_map: dict[str, str] = {}
+
+    tp = pins['third_party_downloads']
+    items = [
+        pins['ipsw_tool']['macos'],
+        tp['opencore_1_0_5'],
+        tp['ocbinarydata_hfsplus'],
+        tp['virtualsmc_1_3_8'],
+        tp['psp_2_0_5'],
+        tp['python_x86_64'],
+        tp['python_arm64'],
+        *tp['python_site_wheels'],
+    ]
+    for it in items:
+        sha = it['sha256'].lower()
+        p = download_resumable(it['url'], cache_dir / 'sha256' / sha, sha)
+        sha_routes[f'/sha256/{sha}'] = p
+
+    gg = pins['golden_gate']
+    kdk_sha = gg['donor_kdk_sha256'].lower()
+    kdk_local = cache_dir / 'sha256' / kdk_sha
+    if kdk_local.is_file():
+        sha_routes[f'/sha256/{kdk_sha}'] = kdk_local
+    else:
+        proxy_map[kdk_sha] = gg['donor_kdk_url']
+
+    inst_sha = gg['donor_installer_sha256'].lower()
+    inst_local = cache_dir / 'sha256' / inst_sha
+    if inst_local.is_file():
+        sha_routes[f'/sha256/{inst_sha}'] = inst_local
+    else:
+        proxy_map[inst_sha] = gg['donor_installer_url']
+    return sha_routes, proxy_map
+
+
+def run_zero_donor_recovery_build(
+    args: argparse.Namespace,
+    pins: dict,
+    qemu_exe: Path,
+    qemu_img: Path,
+    kit_tgz: Path,
+    out_disk: Path,
+    out_oc: Path,
+    cache_dir: Path,
+) -> int:
+    """Boot clean-slate Apple BaseSystem.dmg via QMP and execute Golden Gate installation."""
+    fw_code, fw_vars_tpl = resolve_ovmf_firmware(qemu_exe, cache_dir, pins)
+    driver_py = Path(__file__).resolve().parent / 'guest_assemble_driver.py'
+
+    with tempfile.TemporaryDirectory(prefix='gg-zdonor-') as td:
+        tmp = Path(td)
+        emit_progress(22, 'Apple BaseSystem と Recovery EFI を検証・作成しています…')
+        rec_img = prepare_recovery_boot_image(pins, cache_dir, tmp)
+        nvram_vars = tmp / 'ovmf_vars.fd'
+        shutil.copy2(fw_vars_tpl, nvram_vars)
+        work_qcow2 = tmp / 'gg-work.qcow2'
+        subprocess.run([str(qemu_img), 'create', '-f', 'qcow2', str(work_qcow2), '90G'], check=True)
+
+        emit_progress(26, 'ホスト側パッケージキャッシュと HTTP Range ブリッジを準備しています…')
+        sha_routes, proxy_map = stage_host_mirror_assets(pins, cache_dir)
+        ipsw_sha = pins['golden_gate']['ipsw_sha256'].lower()
+        ipsw_path = args.ipsw.resolve()
+        routes: dict[str, Path] = {
+            '/source.ipsw': ipsw_path,
+            f'/sha256/{ipsw_sha}': ipsw_path,
+            '/GoldenGateKit-macos.tar.gz': kit_tgz,
+            '/guest_assemble_driver.py': driver_py,
+            **sha_routes,
+        }
+
+        upload_tgz = tmp / 'gg-oc.tar.gz'
+        qmp_port = free_port()
+        with IPSWBridgeServer(routes, upload_tgz, proxy_sha_map=proxy_map) as srv:
+            py_sha = pins['third_party_downloads']['python_x86_64']['sha256'].lower()
+            mem = {'/bootstrap.sh': build_bootstrap_sh(srv.port, py_sha, 'GGTARGET01', 'GGWORK01')}
+            srv.httpd.memory_routes = mem  # type: ignore[attr-defined]
+
+            serial_log = tmp / 'recovery-serial.log'
+            scr_ppm = tmp / 'rec-screen.ppm'
+            emit_progress(28, 'ゼロドナー macOS Recovery ビルダーを起動しています…')
+            qemu_cmd = [
+                str(qemu_exe),
+                '-accel', 'whpx,hyperv=off',
+                '-machine', 'q35,memory-backend=ram,max-ram-below-4g=1G',
+                '-object', 'memory-backend-ram,id=ram,size=8192M',
+                '-cpu', 'Haswell-noTSX,vendor=GenuineIntel,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,-arat,enforce',
+                '-smp', '4',
+                '-device', f'isa-applesmc,osk={APPLE_OSK}',
+                '-drive', f'if=pflash,format=raw,readonly=on,file={fw_code}',
+                '-drive', f'if=pflash,format=raw,file={nvram_vars}',
+                '-device', 'usb-ehci,id=ehci',
+                '-device', 'usb-kbd',
+                '-device', 'usb-tablet',
+                '-drive', f'id=recov,if=none,format=raw,readonly=on,file={rec_img}',
+                '-device', 'ide-hd,drive=recov,bootindex=0',
+                '-drive', f'id=ggwork,if=none,format=qcow2,file={work_qcow2}',
+                '-device', 'nvme,drive=ggwork,serial=GGWORK01',
+                '-drive', f'id=ggtarget,if=none,format=qcow2,file={out_disk}',
+                '-device', 'nvme,drive=ggtarget,serial=GGTARGET01',
+                '-netdev', 'user,id=net0',
+                '-device', 'virtio-net-pci,netdev=net0',
+                '-vga', 'std',
+                '-display', 'none',
+                '-serial', f'file:{serial_log}',
+                '-qmp', f'tcp:127.0.0.1:{qmp_port},server=on,wait=off',
+            ]
+            proc = subprocess.Popen(qemu_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                qmp = None
+                qmp_deadline = time.time() + 60
+                while time.time() < qmp_deadline and proc.poll() is None:
+                    try:
+                        qmp = QmpClient('127.0.0.1', qmp_port)
+                        break
+                    except OSError:
+                        time.sleep(0.5)
+                if qmp is None:
+                    raise RuntimeError('Zero-Donor Recovery QEMU QMP port did not open')
+
+                try:
+                    # Speed-independent readiness wait via screendump polling
+                    ui_deadline = time.time() + 480
+                    ui_ready = False
+                    sent_lang_ret = False
+                    while time.time() < ui_deadline and proc.poll() is None:
+                        try:
+                            w, h, px = qmp.screendump(scr_ppm)
+                            if ppm_has_recovery_menubar(w, h, px):
+                                ui_ready = True
+                                break
+                            # If stuck on language selector (~bright center box without top bar) >120s, press Return
+                            if not sent_lang_ret and time.time() > ui_deadline - 300:
+                                qmp.send_key(['ret'])
+                                sent_lang_ret = True
+                        except Exception:
+                            pass
+                        time.sleep(3)
+                    if not ui_ready:
+                        raise RuntimeError('macOS Recovery UI did not become ready in time')
+
+                    emit_progress(30, 'Recovery Terminal から自動インストーラーを起動しています…')
+                    bootstrap_cmd = f'curl -fsSL http://10.0.2.2:{srv.port}/bootstrap.sh | bash\n'
+                    for attempt in range(1, 4):
+                        qmp.click_abs(242, 16)
+                        time.sleep(1.5)
+                        qmp.type_text('ter\n', hold_time_ms=35, sleep_sec=0.1)
+                        time.sleep(2.5)
+                        qmp.click_abs(320, 260)
+                        time.sleep(0.6)
+                        qmp.type_text(bootstrap_cmd, hold_time_ms=35, sleep_sec=0.06)
+                        if srv.bridge_active.wait(timeout=30):
+                            break
+                        if attempt == 3:
+                            raise RuntimeError('Recovery Terminal failed to contact host HTTP bridge after 3 attempts')
+                finally:
+                    qmp.close()
+
+                # Wait for completion from guest
+                build_deadline = time.time() + 7200
+                while time.time() < build_deadline and proc.poll() is None:
+                    if srv.upload_received.wait(timeout=5):
+                        break
+                if not srv.upload_received.is_set() or not upload_tgz.is_file():
+                    raise RuntimeError('Golden Gate guest assembly timed out or failed before uploading OpenCore bundle')
+
+                emit_progress(96, '生成した OpenCore パックを展開しています…')
+                unpack_oc_bundle(upload_tgz, out_oc)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+    return 0
+
+
 def run_build(args: argparse.Namespace) -> int:
     pins_path = args.pins.resolve()
     pins = json.loads(pins_path.read_text(encoding='utf-8'))
 
     emit_progress(5, 'IPSW ファイルを検証しています…')
     ipsw_meta = validate_ipsw(args.ipsw.resolve())
-    donor = discover_donor_vm(args.donor_vm_dir)
-    if donor is None:
-        raise RuntimeError(
-            'ローカルの Reims macOS VM（ビルダー用）が見つかりません。先に Reims Manager で Tahoe 等 1 台の macOS VM を準備してください。'
-        )
+    donor = None if args.zero_donor else discover_donor_vm(args.donor_vm_dir)
 
     out_disk = args.out_qcow2.resolve()
     out_oc = args.out_oc_dir.resolve() if args.out_oc_dir else Path(str(out_disk) + '.gg-oc')
@@ -254,10 +970,11 @@ def run_build(args: argparse.Namespace) -> int:
     if args.dry_run:
         with IPSWBridgeServer({'/source.ipsw': args.ipsw.resolve()}, out_oc.parent / '.dry-upload.tgz') as srv:
             report = {
-                'schema': 1,
+                'schema': 2,
                 'dry_run': True,
+                'mode': 'donor-vm' if donor else 'zero-donor-recovery',
                 'ipsw': ipsw_meta,
-                'donor_vm': donor['vm_dir'],
+                'donor_vm': donor['vm_dir'] if donor else None,
                 'bridge_port': srv.port,
                 'out_qcow2': str(out_disk),
                 'out_oc_dir': str(out_oc),
@@ -265,12 +982,7 @@ def run_build(args: argparse.Namespace) -> int:
             print(json.dumps(report, indent=2))
         return 0
 
-    donor_qemu = donor.get('qemu') or donor['config'].get('qemu_executable') or ''
-    qemu_exe = Path(args.qemu_exe) if args.qemu_exe else Path(donor_qemu)
-    qemu_img = Path(args.qemu_img) if args.qemu_img else (qemu_exe.parent / 'qemu-img.exe')
-    if not qemu_img.is_file() or not qemu_exe.is_file():
-        raise FileNotFoundError(f'QEMU binaries missing for builder pass: {qemu_exe} / {qemu_img}')
-
+    qemu_exe, qemu_img = resolve_qemu_tools(args, donor)
     kit_tgz = args.kit.resolve() if args.kit else ensure_kit_downloaded(pins, cache_dir)
     out_disk.parent.mkdir(parents=True, exist_ok=True)
     if out_disk.exists():
@@ -279,14 +991,24 @@ def run_build(args: argparse.Namespace) -> int:
     emit_progress(20, f'Golden Gate 用仮想ディスク ({args.disk_gib} GiB) を作成しています…')
     subprocess.run([str(qemu_img), 'create', '-f', 'qcow2', str(out_disk), f'{args.disk_gib}G'], check=True)
 
+    if donor is None:
+        rc = run_zero_donor_recovery_build(args, pins, qemu_exe, qemu_img, kit_tgz, out_disk, out_oc, cache_dir)
+        emit_progress(100, f'完了: {out_disk}')
+        return rc
+
+    # Donor VM fast path (-snapshot)
     driver_py = Path(__file__).resolve().parent / 'guest_assemble_driver.py'
+    sha_routes, proxy_map = stage_host_mirror_assets(pins, cache_dir)
+    ipsw_sha = pins['golden_gate']['ipsw_sha256'].lower()
     with tempfile.TemporaryDirectory(prefix='gg-builder-') as td:
         tmp = Path(td)
         upload_tgz = tmp / 'gg-oc.tar.gz'
         routes = {
             '/source.ipsw': args.ipsw.resolve(),
+            f'/sha256/{ipsw_sha}': args.ipsw.resolve(),
             '/GoldenGateKit-macos.tar.gz': kit_tgz,
             '/guest_assemble_driver.py': driver_py,
+            **sha_routes,
         }
         ssh_port = free_port()
         cfg = donor['config']
@@ -294,22 +1016,26 @@ def run_build(args: argparse.Namespace) -> int:
         key_file = donor['key']
         nvram_vars = tmp / 'ovmf_vars.fd'
         shutil.copy2(cfg['firmware_vars'], nvram_vars)
+        work_qcow2 = tmp / 'gg-work.qcow2'
+        subprocess.run([str(qemu_img), 'create', '-f', 'qcow2', str(work_qcow2), '90G'], check=True)
 
-        with IPSWBridgeServer(routes, upload_tgz) as srv:
+        with IPSWBridgeServer(routes, upload_tgz, proxy_sha_map=proxy_map) as srv:
             emit_progress(30, 'ローカル macOS ビルダー環境を起動しています（元 VM は変更されません）…')
             qemu_cmd = [
                 str(qemu_exe),
-                '-accel', 'whpx,kernel-irqchip=off',
-                '-machine', 'q35',
+                '-accel', 'whpx,hyperv=off',
+                '-machine', 'q35,memory-backend=ram,max-ram-below-4g=1G',
+                '-object', f'memory-backend-ram,id=ram,size={max(8192, int(cfg.get("memory_mib", 8192)))}M',
                 '-cpu', cfg.get('cpu', 'Haswell-noTSX,enforce'),
                 '-smp', str(max(4, int(cfg.get('cpus', 4)))),
-                '-m', str(max(8192, int(cfg.get('memory_mib', 8192)))),
                 '-drive', f'if=pflash,format=raw,readonly=on,file={cfg["firmware_code"]}',
                 '-drive', f'if=pflash,format=raw,file={nvram_vars}',
                 '-drive', f'id=opencore,if=none,format=raw,readonly=on,file={cfg["opencore"]}',
                 '-device', 'ide-hd,drive=opencore,bootindex=0',
                 '-drive', f'id=donor,if=none,format=qcow2,snapshot=on,file={cfg.get("active_disk") or cfg["base_disk"]}',
                 '-device', 'nvme,drive=donor,serial=DOONOR01',
+                '-drive', f'id=ggwork,if=none,format=qcow2,file={work_qcow2}',
+                '-device', 'nvme,drive=ggwork,serial=GGWORK01',
                 '-drive', f'id=ggtarget,if=none,format=qcow2,file={out_disk}',
                 '-device', 'nvme,drive=ggtarget,serial=GGTARGET01',
                 '-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22',
@@ -323,12 +1049,8 @@ def run_build(args: argparse.Namespace) -> int:
                 ssh_exe = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'OpenSSH' / 'ssh.exe'
                 ssh_base = [
                     str(ssh_exe), '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
-                    '-o', 'ConnectTimeout=5', '-p', str(ssh_port),
+                    '-o', 'ConnectTimeout=5', '-p', str(ssh_port), '-i', key_file, f'{guest_user}@127.0.0.1',
                 ]
-                if key_file:
-                    ssh_base += ['-i', key_file]
-                ssh_base.append(f'{guest_user}@127.0.0.1')
-
                 ready = False
                 while time.time() < deadline and proc.poll() is None:
                     res = subprocess.run(ssh_base + ['echo', 'READY'], capture_output=True, text=True)
@@ -337,22 +1059,30 @@ def run_build(args: argparse.Namespace) -> int:
                         break
                     time.sleep(3)
                 if not ready:
-                    raise RuntimeError('ビルダー VM への SSH 接続がタイムアウトしました。対象ドナー VM の SSH 設定を確認してください。')
+                    raise RuntimeError('ドナー VM への SSH 接続がタイムアウトしました。--zero-donor でリトライ可能です。')
 
                 emit_progress(45, 'macOS 27 IPSW からディスクを構築しています…')
+                py_sha = pins['third_party_downloads']['python_x86_64']['sha256'].lower()
                 remote_cmd = (
+                    f"set -e; "
+                    f"PY=''; "
+                    f"for cand in /usr/local/lib/hao/python/bin/python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do "
+                    f"  if [ -x \"$cand\" ] && \"$cand\" -c 'import urllib.request' >/dev/null 2>&1; then PY=\"$cand\"; break; fi; "
+                    f"done; "
+                    f"if [ -z \"$PY\" ]; then "
+                    f"  mkdir -p /tmp/gg-py && curl -fsSL http://10.0.2.2:{srv.port}/sha256/{py_sha} -o /tmp/gg-py.tgz && "
+                    f"  tar -xzf /tmp/gg-py.tgz -C /tmp/gg-py --strip-components=1 && PY=/tmp/gg-py/bin/python3.12; "
+                    f"fi; "
                     f"curl -fsSL http://10.0.2.2:{srv.port}/guest_assemble_driver.py -o /tmp/gg_drv.py && "
-                    f"sudo python3 /tmp/gg_drv.py "
-                    f"--ipsw-url http://10.0.2.2:{srv.port}/source.ipsw "
-                    f"--kit-url http://10.0.2.2:{srv.port}/GoldenGateKit-macos.tar.gz "
-                    f"--upload-url http://10.0.2.2:{srv.port}/upload-oc "
-                    f"--target-serial GGTARGET01"
+                    f"sudo \"$PY\" -X utf8 /tmp/gg_drv.py "
+                    f"--bridge-url http://10.0.2.2:{srv.port} "
+                    f"--target-serial GGTARGET01 --work-serial GGWORK01"
                 )
                 run_res = subprocess.run(ssh_base + [remote_cmd], check=False)
                 if run_res.returncode != 0 or not upload_tgz.is_file():
                     raise RuntimeError(f'macOS 27 ディスク構築に失敗しました (exit={run_res.returncode})')
 
-                emit_progress(90, '生成した OpenCore パックを取り出しています…')
+                emit_progress(95, '生成した OpenCore パックを取り出しています…')
                 unpack_oc_bundle(upload_tgz, out_oc)
                 subprocess.run(ssh_base + ['sudo', 'shutdown', '-h', 'now'], check=False, capture_output=True)
                 proc.wait(timeout=45)
@@ -378,8 +1108,9 @@ def main() -> None:
     p.add_argument('--ipsw', type=Path, required=True, help='Path to macOS 27 Restore .ipsw')
     p.add_argument('--out-qcow2', type=Path, required=True, help='Destination disk image (.qcow2)')
     p.add_argument('--out-oc-dir', type=Path, help='Destination OpenCore bundle folder (default: <out-qcow2>.gg-oc)')
-    p.add_argument('--disk-gib', type=int, default=80)
+    p.add_argument('--disk-gib', type=int, default=100)
     p.add_argument('--donor-vm-dir', type=Path)
+    p.add_argument('--zero-donor', action='store_true', help='Force clean-slate Apple Recovery builder (no local donor VM required)')
     p.add_argument('--qemu-exe', type=Path)
     p.add_argument('--qemu-img', type=Path)
     p.add_argument('--kit', type=Path)
