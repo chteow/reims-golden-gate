@@ -14,6 +14,7 @@ Supports two automatic build paths on Windows with zero physical Mac:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 from http import HTTPStatus
 from http.cookiejar import CookieJar
@@ -36,6 +37,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -485,7 +487,7 @@ class QmpClient:
         ]})
 
     def send_key(self, qcodes: list[str], hold_time_ms: int = 35) -> None:
-        keys = [{'type': 'qcode', 'data': {'qcode': q}} for q in qcodes]
+        keys = [{'type': 'qcode', 'data': q} for q in qcodes]
         self.cmd('send-key', {'keys': keys, 'hold-time': hold_time_ms})
 
     def type_text(self, text: str, hold_time_ms: int = 35, sleep_sec: float = 0.08) -> None:
@@ -519,18 +521,48 @@ class QmpClient:
 
 
 def ppm_has_recovery_menubar(w: int, h: int, pixels: bytes) -> bool:
-    """Detect macOS Recovery or Setup Assistant GUI by bright top bar & dark wallpaper contrast."""
+    """Detect macOS Recovery GUI (dark-mode Tahoe or light-mode) while rejecting black/gray/verbose screens."""
     if len(pixels) < w * h * 3 or w < 640 or h < 480:
         return False
-    # Check horizontal strip at y=10 (menu bar) vs center region
-    bar_sum = 0
-    samples = 0
-    for x in range(80, min(w - 80, 600), 16):
+    # 1. Light-mode menu bar: bright strip at y=10 with clear contrast against y=60 body
+    bar_vals: list[int] = []
+    body_vals: list[int] = []
+    for x in range(80, min(w - 80, 600), 8):
         off = (10 * w + x) * 3
-        bar_sum += (pixels[off] + pixels[off + 1] + pixels[off + 2]) // 3
-        samples += 1
-    avg_bar = bar_sum / max(1, samples)
-    return avg_bar > 150
+        bar_vals.append((pixels[off] + pixels[off + 1] + pixels[off + 2]) // 3)
+        off2 = (60 * w + x) * 3
+        body_vals.append((pixels[off2] + pixels[off2 + 1] + pixels[off2 + 2]) // 3)
+    if bar_vals:
+        avg_bar = sum(bar_vals) / len(bar_vals)
+        avg_body = sum(body_vals) / len(body_vals)
+        if avg_bar > 150 and (avg_bar - avg_body) > 25:
+            return True
+
+    # 2. Dark-mode Tahoe Recovery menu bar: non-black dark bar (#1a..#46) with crisp bright menu text at x=16..360
+    #    and uniform empty dark bar across the middle (x=420..min(w-80, 700))
+    mid_vals: list[int] = []
+    for x in range(420, min(w - 80, 700), 8):
+        off = (14 * w + x) * 3
+        mid_vals.append((pixels[off] + pixels[off + 1] + pixels[off + 2]) // 3)
+    if not mid_vals:
+        return False
+    mid_min = min(mid_vals)
+    mid_max = max(mid_vals)
+    if not (12 <= mid_min and mid_max <= 75 and (mid_max - mid_min) < 20):
+        return False
+
+    bar_bright = 0
+    bar_dark = 0
+    for y in range(8, 22):
+        row = y * w
+        for x in range(16, min(w, 360)):
+            off = (row + x) * 3
+            luma = (pixels[off] + pixels[off + 1] + pixels[off + 2]) // 3
+            if luma > 165:
+                bar_bright += 1
+            elif luma < 75:
+                bar_dark += 1
+    return bar_bright >= 250 and bar_dark >= 1500
 
 
 def build_bootstrap_sh(bridge_port: int, python_sha: str, target_serial: str, work_serial: str) -> bytes:
@@ -617,14 +649,22 @@ def prepare_recovery_boot_image(pins: dict, cache_dir: Path, work_dir: Path) -> 
     (stage / 'com.apple.recovery.boot').mkdir(parents=True)
 
     with zipfile.ZipFile(oc_zip, 'r') as zf:
+        names = set(zf.namelist())
         for src, dst in (
             ('X64/EFI/BOOT/BOOTx64.efi', stage / 'EFI/BOOT/BOOTx64.efi'),
             ('X64/EFI/OC/OpenCore.efi', stage / 'EFI/OC/OpenCore.efi'),
             ('X64/EFI/OC/Drivers/OpenRuntime.efi', stage / 'EFI/OC/Drivers/OpenRuntime.efi'),
+            ('X64/EFI/OC/Drivers/OpenPartitionDxe.efi', stage / 'EFI/OC/Drivers/OpenPartitionDxe.efi'),
         ):
-            dst.write_bytes(zf.read(src))
-        # Read sample plist to preserve schema keys cleanly
-        sample_plist = plistlib.loads(zf.read('X64/Docs/SampleCustom.plist'))
+            if src in names:
+                dst.write_bytes(zf.read(src))
+        sample_member = next(
+            (cand for cand in ('Docs/Sample.plist', 'Docs/SampleCustom.plist', 'X64/Docs/Sample.plist', 'X64/Docs/SampleCustom.plist') if cand in names),
+            None,
+        )
+        if sample_member is None:
+            raise FileNotFoundError(f'OpenCore sample plist not found in {oc_zip}')
+        sample_plist = plistlib.loads(zf.read(sample_member))
     (stage / 'EFI/BOOT/.contentVisibility').write_bytes(b'Disabled')
     shutil.copy2(hfs_efi, stage / 'EFI/OC/Drivers/HfsPlus.efi')
 
@@ -644,32 +684,75 @@ def prepare_recovery_boot_image(pins: dict, cache_dir: Path, work_dir: Path) -> 
     extract_kext_from_zip(vsmc_zip, 'VirtualSMC')
 
     # Configure clean auto-booting OpenCore config.plist for BaseSystem Recovery
-    cfg = sample_plist
-    cfg.setdefault('Booter', {}).setdefault('Quirks', {})['ResizeAppleGpuBars'] = -1
-    cfg['Kernel']['Add'] = [
-        {
-            'Arch': 'x86_64', 'BundlePath': 'Lilu.kext', 'Comment': 'Lilu', 'Enabled': True,
-            'ExecutablePath': 'Contents/MacOS/Lilu', 'MaxKernel': '', 'MinKernel': '', 'PlistPath': 'Contents/Info.plist',
-        },
-        {
-            'Arch': 'x86_64', 'BundlePath': 'VirtualSMC.kext', 'Comment': 'VirtualSMC', 'Enabled': True,
-            'ExecutablePath': 'Contents/MacOS/VirtualSMC', 'MaxKernel': '', 'MinKernel': '', 'PlistPath': 'Contents/Info.plist',
-        },
-    ]
-    cfg['Kernel'].setdefault('Quirks', {})['DisableIoMapper'] = True
-    cfg['Kernel']['Quirks']['XhciPortLimit'] = True
+    # (matches proven QEMU/WHPX base.py profile; QEMU provides isa-applesmc so no VirtualSMC/Lilu kexts needed)
+    cfg = copy.deepcopy(sample_plist)
+    for warn_key in [k for k in list(cfg.keys()) if str(k).startswith('#WARNING')]:
+        del cfg[warn_key]
+    for section, keys in (
+        ('ACPI', ('Add', 'Delete', 'Patch')),
+        ('Booter', ('MmioWhitelist', 'Patch')),
+        ('Kernel', ('Add', 'Block', 'Force', 'Patch')),
+        ('Misc', ('Entries', 'Tools')),
+    ):
+        sec = cfg.setdefault(section, {})
+        for key in keys:
+            sec[key] = []
+    cfg.setdefault('DeviceProperties', {})['Add'] = {'PciRoot(0x0)/Pci(0x3,0x0)': {'built-in': b'\x01'}}
+    cfg['DeviceProperties']['Delete'] = {}
+
+    cfg.setdefault('Booter', {}).setdefault('Quirks', {}).update({
+        'EnableWriteUnprotector': False,
+        'RebuildAppleMemoryMap': True,
+        'SyncRuntimePermissions': True,
+    })
+    cfg['Kernel'].setdefault('Emulate', {})['DummyPowerManagement'] = True
+    cfg['Kernel'].setdefault('Quirks', {}).update({
+        'AppleXcpmExtraMsrs': True,
+        'DisableLinkeditJettison': False,
+        'ForceSecureBootScheme': False,
+    })
     cfg['Misc']['Boot'].update({'ShowPicker': False, 'Timeout': 0, 'HideAuxiliary': False, 'PollAppleHotKeys': True, 'PickerMode': 'Builtin'})
     cfg['Misc']['Debug'].update({'AppleDebug': False, 'ApplePanic': True, 'DisableWatchDog': True, 'Target': 0})
     cfg['Misc']['Security'].update({'AllowSetDefault': True, 'DmgLoading': 'Any', 'ScanPolicy': 0, 'SecureBootModel': 'Disabled', 'Vault': 'Optional'})
-    nvram_add = cfg['NVRAM'].setdefault('Add', {}).setdefault('7C436110-AB2A-4BBB-A880-FE41995C9F82', {})
-    nvram_add['boot-args'] = '-no_compat_check amfi_get_out_of_my_way=1 -v'
-    nvram_add['csr-active-config'] = b'\x03\x00\x00\x00'
-    cfg['PlatformInfo']['Generic'].update({'SystemProductName': 'iMac20,1', 'AdviseFeatures': True, 'MaxBIOSVersion': True})
+    apple_guid = '7C436110-AB2A-4BBB-A880-FE41995C9F82'
+    nvram_add = cfg['NVRAM'].setdefault('Add', {}).setdefault(apple_guid, {})
+    nvram_add.update({
+        'boot-args': '-v keepsyms=1 serial=3 debug=0x108 -no_compat_check amfi_get_out_of_my_way=1',
+        'csr-active-config': b'\x03\x00\x00\x00',
+        'prev-lang:kbd': b'en:252',
+        'run-efi-updater': 'No',
+    })
+    nvram_del = cfg['NVRAM'].setdefault('Delete', {}).setdefault(apple_guid, [])
+    for key in ('boot-args', 'prev-lang:kbd'):
+        if key not in nvram_del:
+            nvram_del.append(key)
+    cfg['PlatformInfo']['Generic'].update({
+        'SystemProductName': 'iMac20,1',
+        'SystemUUID': str(uuid.uuid4()).upper(),
+        'ROM': b'\x02REIMS',
+        'AdviseFeatures': True,
+        'MaxBIOSVersion': True,
+    })
     cfg['UEFI']['APFS'].update({'EnableJumpstart': True, 'HideVerbose': True, 'MinDate': 0, 'MinVersion': 0})
-    cfg['UEFI']['Drivers'] = [
+    drv_template = next(
+        (d for d in cfg['UEFI'].get('Drivers', []) if isinstance(d, dict) and d.get('Path') == 'OpenRuntime.efi'),
         {'Arguments': '', 'Comment': '', 'Enabled': True, 'LoadEarly': False, 'Path': 'OpenRuntime.efi'},
-        {'Arguments': '', 'Comment': '', 'Enabled': True, 'LoadEarly': False, 'Path': 'HfsPlus.efi'},
-    ]
+    )
+    drivers: list[dict] = []
+    for drv_path, drv_comment in (
+        ('OpenRuntime.efi', 'OpenRuntime'),
+        ('OpenPartitionDxe.efi', 'Apple partition map support'),
+        ('HfsPlus.efi', 'HFS+ driver'),
+    ):
+        if (stage / 'EFI/OC/Drivers' / drv_path).is_file():
+            entry = copy.deepcopy(drv_template)
+            entry['Path'] = drv_path
+            entry['Comment'] = drv_comment
+            entry['Enabled'] = True
+            entry['LoadEarly'] = False
+            drivers.append(entry)
+    cfg['UEFI']['Drivers'] = drivers
+    cfg['UEFI'].setdefault('Output', {})['Resolution'] = '1280x800'
     cfg['UEFI']['Quirks'].update({'ReleaseUsbOwnership': True, 'UnblockFsConnect': False})
     (stage / 'EFI/OC/config.plist').write_bytes(plistlib.dumps(cfg, sort_keys=False))
 
@@ -722,7 +805,8 @@ def discover_donor_vm(explicit_dir: Path | None) -> dict | None:
             qemu = cfg.get('qemu_executable') or default_qemu
             if disk and Path(disk).is_file() and key_p.is_file():
                 is_gg = str(cfg.get('rom', '')).lower().endswith('reimsgraphics.rom')
-                discovered.append((is_gg, {
+                is_root = (guest.get('user') or 'root') == 'root'
+                discovered.append((not is_root, is_gg, {
                     'vm_dir': str(vm_dir),
                     'config': cfg,
                     'guest': guest,
@@ -733,8 +817,8 @@ def discover_donor_vm(explicit_dir: Path | None) -> dict | None:
             continue
     if not discovered:
         return None
-    discovered.sort(key=lambda item: item[0])
-    return discovered[0][1]
+    discovered.sort(key=lambda item: (item[0], item[1]))
+    return discovered[0][2]
 
 
 def free_port() -> int:
@@ -768,6 +852,11 @@ def ensure_kit_downloaded(pins: dict, cache_dir: Path) -> Path:
             if err.code == HTTPStatus.NOT_FOUND and url != urls[-1]:
                 continue
             raise RuntimeError(f'GoldenGateKit download failed ({err}) from {url}') from err
+        except ValueError as err:
+            last_err = err
+            if url != urls[-1]:
+                continue
+            raise RuntimeError(f'GoldenGateKit verification failed ({err}) from {url}') from err
     raise RuntimeError(f'GoldenGateKit download failed ({last_err})')
 
 
@@ -909,7 +998,7 @@ def run_zero_donor_recovery_build(
                 '-accel', 'whpx,hyperv=off',
                 '-machine', 'q35,memory-backend=ram,max-ram-below-4g=1G',
                 '-object', 'memory-backend-ram,id=ram,size=8192M',
-                '-cpu', 'Haswell-noTSX,vendor=GenuineIntel,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,-arat,enforce',
+                '-cpu', 'Haswell-noTSX,stepping=3,vendor=GenuineIntel,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,-arat,enforce',
                 '-smp', '4',
                 '-global', 'ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off',
                 '-global', 'ICH9-LPC.disable_s3=1',
@@ -919,7 +1008,7 @@ def run_zero_donor_recovery_build(
                 '-drive', f'if=pflash,format=raw,file={nvram_vars}',
                 '-smbios', 'type=2',
                 '-device', 'ich9-ahci,id=sata,addr=0x2',
-                '-drive', f'id=recov,if=none,format=raw,readonly=on,file={rec_img}',
+                '-drive', f'id=recov,if=none,format=raw,snapshot=on,file={rec_img}',
                 '-device', 'ide-hd,bus=sata.2,drive=recov,bootindex=1',
                 '-device', 'qemu-xhci,id=xhci,addr=0x5,p2=8,p3=6,conditional-intr-mapping=on',
                 '-device', 'usb-kbd,id=kbd,bus=xhci.0',
@@ -935,7 +1024,9 @@ def run_zero_donor_recovery_build(
                 '-serial', f'file:{serial_log}',
                 '-qmp', f'tcp:127.0.0.1:{qmp_port},server=on,wait=off',
             ]
-            proc = subprocess.Popen(qemu_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            qemu_stderr_log = tmp / 'recovery-qemu-stderr.log'
+            with qemu_stderr_log.open('wb') as ferr:
+                proc = subprocess.Popen(qemu_cmd, stdout=subprocess.DEVNULL, stderr=ferr)
             try:
                 qmp = None
                 qmp_deadline = time.time() + 60
@@ -946,7 +1037,8 @@ def run_zero_donor_recovery_build(
                     except OSError:
                         time.sleep(0.5)
                 if qmp is None:
-                    raise RuntimeError('Zero-Donor Recovery QEMU QMP port did not open')
+                    tail = '\n'.join(qemu_stderr_log.read_text(encoding='utf-8', errors='replace').splitlines()[-20:])
+                    raise RuntimeError(f'Zero-Donor Recovery QEMU QMP port did not open (rc={proc.poll()}): {tail}')
 
                 try:
                     # Speed-independent readiness wait via screendump polling
@@ -1052,110 +1144,133 @@ def run_build(args: argparse.Namespace) -> int:
         emit_progress(100, f'完了: {out_disk}')
         return rc
 
-    # Donor VM fast path (-snapshot)
-    driver_py = Path(__file__).resolve().parent / 'guest_assemble_driver.py'
-    sha_routes, proxy_map = stage_host_mirror_assets(pins, cache_dir)
-    ipsw_sha = pins['golden_gate']['ipsw_sha256'].lower()
-    with tempfile.TemporaryDirectory(prefix='gg-builder-') as td:
-        tmp = Path(td)
-        upload_tgz = tmp / 'gg-oc.tar.gz'
-        routes = {
-            '/source.ipsw': args.ipsw.resolve(),
-            f'/sha256/{ipsw_sha}': args.ipsw.resolve(),
-            '/GoldenGateKit-macos.tar.gz': kit_tgz,
-            '/guest_assemble_driver.py': driver_py,
-            **sha_routes,
-        }
-        gta = _locate_guest_tools_agent()
-        if gta is not None:
-            routes['/guest-tools-agent.py'] = gta
-        ssh_port = free_port()
-        cfg = donor['config']
-        guest_user = donor['guest'].get('user') or 'root'
-        key_file = donor['key']
-        nvram_vars = tmp / 'ovmf_vars.fd'
-        shutil.copy2(cfg['firmware_vars'], nvram_vars)
-        work_qcow2 = tmp / 'gg-work.qcow2'
-        subprocess.run([str(qemu_img), 'create', '-f', 'qcow2', str(work_qcow2), '90G'], check=True)
+    # Donor VM fast path (-snapshot) with automatic fallback to Zero-Donor Recovery
+    try:
+        driver_py = Path(__file__).resolve().parent / 'guest_assemble_driver.py'
+        sha_routes, proxy_map = stage_host_mirror_assets(pins, cache_dir)
+        ipsw_sha = pins['golden_gate']['ipsw_sha256'].lower()
+        with tempfile.TemporaryDirectory(prefix='gg-builder-') as td:
+            tmp = Path(td)
+            upload_tgz = tmp / 'gg-oc.tar.gz'
+            routes = {
+                '/source.ipsw': args.ipsw.resolve(),
+                f'/sha256/{ipsw_sha}': args.ipsw.resolve(),
+                '/GoldenGateKit-macos.tar.gz': kit_tgz,
+                '/guest_assemble_driver.py': driver_py,
+                **sha_routes,
+            }
+            gta = _locate_guest_tools_agent()
+            if gta is not None:
+                routes['/guest-tools-agent.py'] = gta
+            ssh_port = free_port()
+            cfg = donor['config']
+            guest_user = donor['guest'].get('user') or 'root'
+            key_file = donor['key']
+            nvram_vars = tmp / 'ovmf_vars.fd'
+            shutil.copy2(cfg['firmware_vars'], nvram_vars)
+            work_qcow2 = tmp / 'gg-work.qcow2'
+            subprocess.run([str(qemu_img), 'create', '-f', 'qcow2', str(work_qcow2), '90G'], check=True)
+            donor_stderr_log = tmp / 'donor-qemu-stderr.log'
 
-        with IPSWBridgeServer(routes, upload_tgz, proxy_sha_map=proxy_map) as srv:
-            emit_progress(30, 'ローカル macOS ビルダー環境を起動しています（元 VM は変更されません）…')
-            qemu_cmd = [
-                str(qemu_exe),
-                '-L', str(Path(cfg['firmware_code']).parent),
-                '-accel', 'whpx,hyperv=off',
-                '-machine', 'q35,memory-backend=ram,max-ram-below-4g=1G',
-                '-object', f'memory-backend-ram,id=ram,size={max(8192, int(cfg.get("memory_mib", 8192)))}M',
-                '-cpu', cfg.get('cpu', 'Haswell-noTSX,enforce'),
-                '-smp', str(max(4, int(cfg.get('cpus', 4)))),
-                '-global', 'ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off',
-                '-global', 'ICH9-LPC.disable_s3=1',
-                '-global', 'ICH9-LPC.disable_s4=1',
-                '-device', f'isa-applesmc,osk={APPLE_OSK}',
-                '-drive', f'if=pflash,format=raw,readonly=on,file={cfg["firmware_code"]}',
-                '-drive', f'if=pflash,format=raw,file={nvram_vars}',
-                '-smbios', 'type=2',
-                '-device', 'ich9-ahci,id=sata,addr=0x2',
-                '-drive', f'id=opencore,if=none,format=raw,readonly=on,file={cfg["opencore"]}',
-                '-device', 'ide-hd,bus=sata.2,drive=opencore,bootindex=1',
-                '-drive', f'id=donor,if=none,format=qcow2,snapshot=on,file={cfg.get("active_disk") or cfg["base_disk"]}',
-                '-device', 'ide-hd,bus=sata.3,drive=donor,rotation_rate=1',
-                '-drive', f'id=ggwork,if=none,format=qcow2,file={work_qcow2}',
-                '-device', 'nvme,drive=ggwork,serial=GGWORK01',
-                '-drive', f'id=ggtarget,if=none,format=qcow2,file={out_disk}',
-                '-device', 'nvme,drive=ggtarget,serial=GGTARGET01',
-                '-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22',
-                '-device', 'virtio-net-pci,netdev=net0',
-                '-display', 'none',
-                '-snapshot',
-            ]
-            proc = subprocess.Popen(qemu_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                deadline = time.time() + 240
-                ssh_exe = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'OpenSSH' / 'ssh.exe'
-                ssh_base = [
-                    str(ssh_exe), '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
-                    '-o', 'ConnectTimeout=5', '-p', str(ssh_port), '-i', key_file, f'{guest_user}@127.0.0.1',
+            with IPSWBridgeServer(routes, upload_tgz, proxy_sha_map=proxy_map) as srv:
+                emit_progress(30, 'ローカル macOS ビルダー環境を起動しています（元 VM は変更されません）…')
+                qemu_cmd = [
+                    str(qemu_exe),
+                    '-L', str(Path(cfg['firmware_code']).parent),
+                    '-accel', 'whpx,hyperv=off',
+                    '-machine', 'q35,memory-backend=ram,max-ram-below-4g=1G',
+                    '-object', f'memory-backend-ram,id=ram,size={max(8192, int(cfg.get("memory_mib", 8192)))}M',
+                    '-cpu', cfg.get('cpu', 'Haswell-noTSX,enforce'),
+                    '-smp', str(max(4, int(cfg.get('cpus', 4)))),
+                    '-global', 'ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off',
+                    '-global', 'ICH9-LPC.disable_s3=1',
+                    '-global', 'ICH9-LPC.disable_s4=1',
+                    '-device', f'isa-applesmc,osk={APPLE_OSK}',
+                    '-drive', f'if=pflash,format=raw,readonly=on,file={cfg["firmware_code"]}',
+                    '-drive', f'if=pflash,format=raw,file={nvram_vars}',
+                    '-smbios', 'type=2',
+                    '-device', 'ich9-ahci,id=sata,addr=0x2',
+                    '-drive', f'id=opencore,if=none,format=raw,snapshot=on,file={cfg["opencore"]}',
+                    '-device', 'ide-hd,bus=sata.2,drive=opencore,bootindex=1',
+                    '-drive', f'id=donor,if=none,format=qcow2,snapshot=on,file={cfg.get("active_disk") or cfg["base_disk"]}',
+                    '-device', 'ide-hd,bus=sata.3,drive=donor,rotation_rate=1',
+                    '-drive', f'id=ggwork,if=none,format=qcow2,file={work_qcow2}',
+                    '-device', 'nvme,drive=ggwork,serial=GGWORK01',
+                    '-drive', f'id=ggtarget,if=none,format=qcow2,file={out_disk}',
+                    '-device', 'nvme,drive=ggtarget,serial=GGTARGET01',
+                    '-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22',
+                    '-device', 'virtio-net-pci,netdev=net0',
+                    '-display', 'none',
+                    '-snapshot',
                 ]
-                ready = False
-                while time.time() < deadline and proc.poll() is None:
-                    res = subprocess.run(ssh_base + ['echo', 'READY'], capture_output=True, text=True)
-                    if res.returncode == 0 and 'READY' in res.stdout:
-                        ready = True
-                        break
-                    time.sleep(3)
-                if not ready:
-                    raise RuntimeError('ドナー VM への SSH 接続がタイムアウトしました。--zero-donor でリトライ可能です。')
+                with donor_stderr_log.open('wb') as ferr:
+                    proc = subprocess.Popen(qemu_cmd, stdout=subprocess.DEVNULL, stderr=ferr)
+                try:
+                    deadline = time.time() + 240
+                    ssh_exe = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'OpenSSH' / 'ssh.exe'
+                    null_known_hosts = 'NUL' if os.name == 'nt' else '/dev/null'
+                    ssh_base = [
+                        str(ssh_exe), '-o', 'StrictHostKeyChecking=no', '-o', f'UserKnownHostsFile={null_known_hosts}',
+                        '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-p', str(ssh_port), '-i', key_file,
+                        f'{guest_user}@127.0.0.1',
+                    ]
+                    ready = False
+                    while time.time() < deadline and proc.poll() is None:
+                        res = subprocess.run(ssh_base + ['echo', 'READY'], capture_output=True, text=True)
+                        if res.returncode == 0 and 'READY' in res.stdout:
+                            ready = True
+                            break
+                        time.sleep(3)
+                    if not ready:
+                        tail = '\n'.join(donor_stderr_log.read_text(encoding='utf-8', errors='replace').splitlines()[-20:])
+                        raise RuntimeError(f'ドナー VM への SSH 接続がタイムアウトしました (rc={proc.poll()}): {tail}')
 
-                emit_progress(45, 'macOS 27 IPSW からディスクを構築しています…')
-                py_sha = pins['third_party_downloads']['python_x86_64']['sha256'].lower()
-                remote_cmd = (
-                    f"set -e; "
-                    f"PY=''; "
-                    f"for cand in /usr/local/lib/hao/python/bin/python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do "
-                    f"  if [ -x \"$cand\" ] && \"$cand\" -c 'import urllib.request' >/dev/null 2>&1; then PY=\"$cand\"; break; fi; "
-                    f"done; "
-                    f"if [ -z \"$PY\" ]; then "
-                    f"  mkdir -p /tmp/gg-py && curl -fsSL http://10.0.2.2:{srv.port}/sha256/{py_sha} -o /tmp/gg-py.tgz && "
-                    f"  tar -xzf /tmp/gg-py.tgz -C /tmp/gg-py --strip-components=1 && PY=/tmp/gg-py/bin/python3.12; "
-                    f"fi; "
-                    f"curl -fsSL http://10.0.2.2:{srv.port}/guest_assemble_driver.py -o /tmp/gg_drv.py && "
-                    f"sudo \"$PY\" -X utf8 /tmp/gg_drv.py "
-                    f"--bridge-url http://10.0.2.2:{srv.port} "
-                    f"--target-serial GGTARGET01 --work-serial GGWORK01"
-                )
-                run_res = subprocess.run(ssh_base + [remote_cmd], check=False)
-                if run_res.returncode != 0 or not upload_tgz.is_file():
-                    raise RuntimeError(f'macOS 27 ディスク構築に失敗しました (exit={run_res.returncode})')
+                    priv_check = subprocess.run(
+                        ssh_base + ['sh -c "id -u | grep -qx 0 || sudo -n true"'],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    if priv_check.returncode != 0:
+                        raise RuntimeError(f'ドナー VM ({guest_user}) でパスワードなし sudo/root を使用できません。')
 
-                emit_progress(95, '生成した OpenCore パックを取り出しています…')
-                unpack_oc_bundle(upload_tgz, out_oc)
-                subprocess.run(ssh_base + ['sudo', 'shutdown', '-h', 'now'], check=False, capture_output=True)
-                proc.wait(timeout=45)
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=10)
+                    emit_progress(45, 'macOS 27 IPSW からディスクを構築しています…')
+                    py_sha = pins['third_party_downloads']['python_x86_64']['sha256'].lower()
+                    sudo_prefix = '' if guest_user == 'root' else 'sudo -n '
+                    remote_cmd = (
+                        f"set -e; "
+                        f"PY=''; "
+                        f"for cand in /usr/local/lib/hao/python/bin/python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do "
+                        f"  if [ -x \"$cand\" ] && \"$cand\" -c 'import urllib.request' >/dev/null 2>&1; then PY=\"$cand\"; break; fi; "
+                        f"done; "
+                        f"if [ -z \"$PY\" ]; then "
+                        f"  mkdir -p /tmp/gg-py && curl -fsSL http://10.0.2.2:{srv.port}/sha256/{py_sha} -o /tmp/gg-py.tgz && "
+                        f"  tar -xzf /tmp/gg-py.tgz -C /tmp/gg-py --strip-components=1 && PY=/tmp/gg-py/bin/python3.12; "
+                        f"fi; "
+                        f"curl -fsSL http://10.0.2.2:{srv.port}/guest_assemble_driver.py -o /tmp/gg_drv.py && "
+                        f"{sudo_prefix}\"$PY\" -X utf8 /tmp/gg_drv.py "
+                        f"--bridge-url http://10.0.2.2:{srv.port} "
+                        f"--target-serial GGTARGET01 --work-serial GGWORK01"
+                    )
+                    run_res = subprocess.run(ssh_base + [remote_cmd], check=False)
+                    if run_res.returncode != 0 or not upload_tgz.is_file():
+                        raise RuntimeError(f'macOS 27 ディスク構築に失敗しました (exit={run_res.returncode})')
+
+                    emit_progress(95, '生成した OpenCore パックを取り出しています…')
+                    unpack_oc_bundle(upload_tgz, out_oc)
+                    subprocess.run(ssh_base + [f'{sudo_prefix}shutdown -h now'], check=False, capture_output=True)
+                    proc.wait(timeout=45)
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=10)
+    except Exception as donor_err:
+        if args.donor_vm_dir is not None:
+            raise
+        emit_progress(21, f'ローカルドナー VM を使えないためゼロドナー Recovery ビルダーへ切り替えます ({donor_err})…')
+        out_disk.unlink(missing_ok=True)
+        subprocess.run([str(qemu_img), 'create', '-f', 'qcow2', str(out_disk), f'{args.disk_gib}G'], check=True)
+        rc = run_zero_donor_recovery_build(args, pins, qemu_exe, qemu_img, kit_tgz, out_disk, out_oc, cache_dir)
+        emit_progress(100, f'完了: {out_disk}')
+        return rc
 
     emit_progress(100, f'完了: {out_disk}')
     return 0

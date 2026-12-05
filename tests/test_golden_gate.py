@@ -300,11 +300,22 @@ class GoldenGateTests(unittest.TestCase):
         w, h = 800, 600
         black = bytearray(w * h * 3)
         self.assertFalse(ipsw_builder.ppm_has_recovery_menubar(w, h, bytes(black)))
+        # Solid WindowServer light-gray splash must NOT trigger
+        solid_gray = bytearray([191] * (w * h * 3))
+        self.assertFalse(ipsw_builder.ppm_has_recovery_menubar(w, h, bytes(solid_gray)))
+        # Light-mode menu bar over dark body
         white_bar = bytearray(w * h * 3)
         for x in range(80, 600):
             off = (10 * w + x) * 3
             white_bar[off:off + 3] = b'\xeb\xeb\xeb'
         self.assertTrue(ipsw_builder.ppm_has_recovery_menubar(w, h, bytes(white_bar)))
+        # Dark-mode Tahoe Recovery menu bar (#1e1e1e bar + crisp bright glyphs at x=16..360)
+        dark_rec = bytearray([30] * (w * h * 3))
+        for y in range(10, 18):
+            for x in range(20, 70):
+                off = (y * w + x) * 3
+                dark_rec[off:off + 3] = b'\xf0\xf0\xf0'
+        self.assertTrue(ipsw_builder.ppm_has_recovery_menubar(w, h, bytes(dark_rec)))
 
     def test_hao_patch_and_guest_agent(self) -> None:
         patch_path = ROOT / 'patches/hao-runtime-electron.patch'
@@ -317,6 +328,181 @@ class GoldenGateTests(unittest.TestCase):
         agent_path = ROOT / 'tools/guest-tools-agent.py'
         self.assertTrue(agent_path.is_file())
         py_compile.compile(str(agent_path), doraise=True)
+
+    def test_prepare_recovery_boot_image_clean_opencore_plist(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cache = tmp / 'cache'
+            work = tmp / 'work'
+            work.mkdir()
+            dmg = cache / 'recovery' / 'BaseSystem.dmg'
+            cl = cache / 'recovery' / 'BaseSystem.chunklist'
+            dmg.parent.mkdir(parents=True)
+            dmg.write_bytes(b'basesystem-dmg' * 128)
+            cl.write_bytes(b'CNKL-stub')
+
+            sample = {
+                '#WARNING - 1': 'strip me',
+                '#WARNING - 2': 'strip me too',
+                'ACPI': {'Add': [{'Path': 'SSDT-PLUG.aml'}], 'Delete': [{'Comment': 'x'}], 'Patch': [{'Comment': 'y'}]},
+                'Booter': {'MmioWhitelist': [{'Address': 1}], 'Patch': [{'Comment': 'p'}], 'Quirks': {'EnableWriteUnprotector': True, 'RebuildAppleMemoryMap': False, 'SyncRuntimePermissions': False, 'ResizeAppleGpuBars': 0}},
+                'DeviceProperties': {'Add': {'PciRoot(0x0)/Pci(0x1b,0x0)': {'layout-id': b'\x01'}}, 'Delete': {'a': ['b']}},
+                'Kernel': {
+                    'Add': [{'BundlePath': 'Fake.kext'}],
+                    'Block': [{'Identifier': 'x'}],
+                    'Emulate': {'DummyPowerManagement': False},
+                    'Force': [{'BundlePath': 'y'}],
+                    'Patch': [{'Comment': 'sample'}],
+                    'Quirks': {'AppleXcpmExtraMsrs': False, 'DisableIoMapper': False, 'XhciPortLimit': False},
+                },
+                'Misc': {
+                    'Boot': {'ShowPicker': True, 'Timeout': 5},
+                    'Debug': {'AppleDebug': True, 'ApplePanic': False, 'DisableWatchDog': False, 'Target': 67},
+                    'Entries': [{'Path': 'x'}],
+                    'Security': {'AllowSetDefault': False, 'DmgLoading': 'Signed', 'ScanPolicy': 17760515, 'SecureBootModel': 'Default', 'Vault': 'Secure'},
+                    'Tools': [{'Path': 'OpenShell.efi'}],
+                },
+                'NVRAM': {'Add': {'7C436110-AB2A-4BBB-A880-FE41995C9F82': {}}, 'Delete': {'7C436110-AB2A-4BBB-A880-FE41995C9F82': []}},
+                'PlatformInfo': {'Generic': {'SystemProductName': 'iMac19,1', 'SystemUUID': '', 'ROM': b'\x11\x22\x33\x44\x55\x66'}},
+                'UEFI': {
+                    'APFS': {'EnableJumpstart': False, 'HideVerbose': False, 'MinDate': -1, 'MinVersion': -1},
+                    'Drivers': [{'Arguments': '', 'Comment': 'rt', 'Enabled': True, 'LoadEarly': False, 'Path': 'OpenRuntime.efi'}],
+                    'Output': {'Resolution': 'Max'},
+                    'Quirks': {'ReleaseUsbOwnership': False, 'UnblockFsConnect': True},
+                },
+            }
+
+            oc_zip = tmp / 'OpenCore.zip'
+            with zipfile.ZipFile(oc_zip, 'w') as zf:
+                zf.writestr('X64/EFI/BOOT/BOOTx64.efi', b'MZboot')
+                zf.writestr('X64/EFI/OC/OpenCore.efi', b'MZoc')
+                zf.writestr('X64/EFI/OC/Drivers/OpenRuntime.efi', b'MZrt')
+                zf.writestr('X64/EFI/OC/Drivers/OpenPartitionDxe.efi', b'MZpart')
+                zf.writestr('Docs/Sample.plist', plistlib.dumps(sample))
+
+            hfs_efi = tmp / 'HfsPlus.efi'
+            hfs_efi.write_bytes(b'MZhfs')
+
+            def make_kext_zip(name: str) -> Path:
+                zp = tmp / f'{name}.zip'
+                with zipfile.ZipFile(zp, 'w') as zf:
+                    zf.writestr(f'{name}.kext/Contents/Info.plist', b'<plist/>')
+                    zf.writestr(f'{name}.kext/Contents/MacOS/{name}', b'\xcf\xfa\xed\xfe')
+                return zp
+
+            lilu_zip = make_kext_zip('Lilu')
+            vsmc_zip = make_kext_zip('VirtualSMC')
+
+            pins = {
+                'opencore': {'url': 'https://example/oc.zip', 'sha256': '1' * 64},
+                'kexts': {'Lilu': {'url': 'https://example/lilu.zip', 'sha256': '2' * 64}},
+                'third_party_downloads': {
+                    'ocbinarydata_hfsplus': {'url': 'https://example/hfs.efi', 'sha256': '3' * 64},
+                    'virtualsmc_1_3_8': {'url': 'https://example/vsmc.zip', 'sha256': '4' * 64},
+                },
+            }
+            dl_map = {
+                '1' * 64: oc_zip,
+                '2' * 64: lilu_zip,
+                '3' * 64: hfs_efi,
+                '4' * 64: vsmc_zip,
+            }
+
+            def fake_dl(url, dest, expected_sha256=None, **kw):
+                return dl_map[expected_sha256]
+
+            with mock.patch.object(ipsw_builder, 'fetch_apple_recovery_image', return_value=(dmg, cl)), \
+                 mock.patch.object(ipsw_builder, 'download_resumable', side_effect=fake_dl):
+                img = ipsw_builder.prepare_recovery_boot_image(pins, cache, work)
+
+            self.assertTrue(img.is_file())
+            cfg = plistlib.loads((work / 'recovery-esp-src/EFI/OC/config.plist').read_bytes())
+            self.assertFalse(any(str(k).startswith('#WARNING') for k in cfg.keys()))
+            self.assertEqual(cfg['ACPI']['Add'], [])
+            self.assertEqual(cfg['Kernel']['Patch'], [])
+            self.assertEqual(cfg['Misc']['Tools'], [])
+            self.assertEqual(cfg['Misc']['Entries'], [])
+            self.assertFalse(cfg['Booter']['Quirks']['EnableWriteUnprotector'])
+            self.assertTrue(cfg['Booter']['Quirks']['RebuildAppleMemoryMap'])
+            self.assertTrue(cfg['Booter']['Quirks']['SyncRuntimePermissions'])
+            self.assertTrue(cfg['Kernel']['Emulate']['DummyPowerManagement'])
+            self.assertTrue(cfg['Kernel']['Quirks']['AppleXcpmExtraMsrs'])
+            apple_nv = cfg['NVRAM']['Add']['7C436110-AB2A-4BBB-A880-FE41995C9F82']
+            self.assertEqual(apple_nv['prev-lang:kbd'], b'en:252')
+            drv_paths = [d['Path'] for d in cfg['UEFI']['Drivers']]
+            self.assertEqual(drv_paths, ['OpenRuntime.efi', 'OpenPartitionDxe.efi', 'HfsPlus.efi'])
+            self.assertEqual(cfg['UEFI']['Output']['Resolution'], '1280x800')
+
+    def test_donor_sudo_failure_falls_back_to_zero_donor_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ipsw_p = tmp / 'test.ipsw'
+            with zipfile.ZipFile(ipsw_p, 'w') as zf:
+                zf.writestr('Restore.plist', plistlib.dumps({'ProductVersion': '27.2.1', 'ProductBuildVersion': '26B131'}))
+            pins_p = ROOT / 'manifest/pins.json'
+            fake_qemu = tmp / 'qemu-system-x86_64.exe'
+            fake_img = tmp / 'qemu-img.exe'
+            fake_kit = tmp / 'kit.tgz'
+            fake_fw = tmp / 'OVMF_VARS.fd'
+            for p in (fake_qemu, fake_img, fake_kit, fake_fw):
+                p.write_bytes(b'stub')
+            out_disk = tmp / 'out.qcow2'
+            out_oc = tmp / 'out.gg-oc'
+
+            donor = {
+                'vm_dir': str(tmp / 'donor'),
+                'config': {
+                    'firmware_code': str(fake_fw),
+                    'firmware_vars': str(fake_fw),
+                    'opencore': str(fake_fw),
+                    'active_disk': str(fake_fw),
+                },
+                'guest': {'user': 'nonroot'},
+                'key': str(fake_fw),
+                'qemu': str(fake_qemu),
+            }
+
+            class FakeProc:
+                def poll(self):
+                    return None
+                def terminate(self):
+                    pass
+                def wait(self, timeout=None):
+                    return 0
+
+            def fake_subproc_run(cmd, *a, **kw):
+                if str(fake_img) in str(cmd[0]):
+                    if len(cmd) >= 5:
+                        Path(cmd[4]).write_bytes(b'qcow2')
+                    return mock.Mock(returncode=0, stdout='', stderr='')
+                if 'echo' in cmd:
+                    return mock.Mock(returncode=0, stdout='READY\n', stderr='')
+                # Passwordless sudo check fails
+                return mock.Mock(returncode=1, stdout='', stderr='sudo: a password is required')
+
+            args = ipsw_builder.argparse.Namespace(
+                ipsw=ipsw_p,
+                out_qcow2=out_disk,
+                out_oc_dir=out_oc,
+                disk_gib=100,
+                donor_vm_dir=None,
+                zero_donor=False,
+                qemu_exe=fake_qemu,
+                qemu_img=fake_img,
+                kit=fake_kit,
+                cache_dir=tmp / 'cache',
+                pins=pins_p,
+                dry_run=False,
+            )
+
+            with mock.patch.object(ipsw_builder, 'discover_donor_vm', return_value=donor), \
+                 mock.patch.object(ipsw_builder, 'stage_host_mirror_assets', return_value=({}, {})), \
+                 mock.patch.object(ipsw_builder.subprocess, 'Popen', return_value=FakeProc()), \
+                 mock.patch.object(ipsw_builder.subprocess, 'run', side_effect=fake_subproc_run), \
+                 mock.patch.object(ipsw_builder, 'run_zero_donor_recovery_build', return_value=0) as zd_mock:
+                rc = ipsw_builder.run_build(args)
+            self.assertEqual(rc, 0)
+            zd_mock.assert_called_once()
 
 
 if __name__ == '__main__':
