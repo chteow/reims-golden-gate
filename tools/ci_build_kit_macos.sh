@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PINS="${PINS_PATH:-$ROOT/manifest/pins.json}"
 OUT_DIR="${OUT_DIR:-$ROOT/artifacts/kit}"
 WORK="${RUNNER_TEMP:-$ROOT/.work}/gg-kit-build"
-BUILD_KERNEL_REPAIRS="${BUILD_KERNEL_REPAIRS:-${CI:-0}}"
+BUILD_KERNEL_REPAIRS="${BUILD_KERNEL_REPAIRS:-0}"
 
 rm -rf "$WORK"
 mkdir -p "$WORK" "$OUT_DIR"
@@ -152,8 +152,8 @@ OC_ZIP_NAME="$(py_get oc_pack_asset)"
 
 echo "==> Building open-source ours artifacts in hao-patcher"
 BUILD_STORE="$WORK/ours-artifacts"
-mkdir -p "$BUILD_STORE" "$WORK/ours-bin"
-python3 -I "$WORK/hao-patcher/tools/display-state-shim/display-state-shim" "$BUILD_STORE/display_state_shim"
+mkdir -p "$BUILD_STORE" "$BUILD_STORE/display_state_shim" "$BUILD_STORE/ws" "$BUILD_STORE/cs" "$BUILD_STORE/codeid" "$BUILD_STORE/ripatch" "$BUILD_STORE/oclp_source" "$WORK/ours-bin"
+python3 -I "$WORK/hao-patcher/tools/display-state-shim/display-state-shim" --out "$BUILD_STORE/display_state_shim/built"
 python3 -I "$WORK/hao-patcher/patches/golden-gate-windowserver-filter/make" "$BUILD_STORE/ws"
 python3 -I "$WORK/hao-patcher/patches/golden-gate-corespotlight-compat/make" "$BUILD_STORE/cs"
 python3 - "$WORK/hao-patcher/patches/golden-gate-userspace/src/corewifi" "$BUILD_STORE/corewifi" <<'PY'
@@ -165,9 +165,9 @@ mod['build'](out)
 PY
 python3 -I "$WORK/hao-patcher/patches/golden-gate-userspace/src/codeid/make" "$BUILD_STORE/codeid" --hao-runtime "$WORK/hao-runtime"
 python3 -I "$WORK/hao-patcher/pipeline/unpack/pristine-tools/build-fl" "$BUILD_STORE/fl"
-python3 -I "$WORK/hao-patcher/pipeline/unpack/build-tools" ripatch "$BUILD_STORE/ripatch"
+python3 -I "$WORK/hao-patcher/pipeline/unpack/build-tools" ripatch "$BUILD_STORE/ripatch/built"
 OCLP_UPSTREAM="https://github.com/dortania/OpenCore-Legacy-Patcher"
-python3 -I "$WORK/hao-patcher/pipeline/unpack/build-tools" oclp-source-rebuild "$BUILD_STORE/oclp_source" --upstream "$OCLP_UPSTREAM"
+python3 -I "$WORK/hao-patcher/pipeline/unpack/build-tools" oclp-source-rebuild "$BUILD_STORE/oclp_source/built" --upstream "$OCLP_UPSTREAM"
 
 if [[ "$BUILD_KERNEL_REPAIRS" != "0" ]]; then
   echo "==> Streaming temporary Apple 26B131/25G342 inputs to compile open-source IntelCommpage.kext (deleted before packing)"
@@ -196,22 +196,21 @@ if [[ "$BUILD_KERNEL_REPAIRS" != "0" ]]; then
   ROS_DSC="$(find "$APPLE_TMP/mnt-ros" -maxdepth 5 -path '*/dyld_shared_cache_x86_64' | head -n1)"
   KDK_DIR="$(find "$APPLE_TMP/mnt-kdk" -maxdepth 4 -type d -name '*.kdk' | head -n1)"
 
-  python3 -I "$WORK/hao-patcher/tools/kernel-foundation/make" kdk-donors "$KDK_DIR" "$APPLE_TMP/kdk-donors" --build 25G342
-  python3 -I "$WORK/hao-patcher/tools/kernel-foundation/make" complete-profile \
+  python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" kdk-donors "$KDK_DIR" "$APPLE_TMP/kdk-donors" --build 25G342
+  python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" complete-profile \
     --profile "$WORK/hao-patcher/tools/kernel-fixes/profiles/26B131" \
     --kernel "$SYS_KERN" --boot-kc "$BOOT_KC" --dyld-cache "$ROS_DSC" \
     --donor-sandbox "$APPLE_TMP/kdk-donors/Sandbox" \
     --donor-iosurface "$APPLE_TMP/kdk-donors/IOSurface" \
     --out "$APPLE_TMP/profile-26B131"
-  python3 -I "$WORK/hao-patcher/tools/kernel-foundation/make" commpage-kext \
+  python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" commpage-kext \
     --profile "$APPLE_TMP/profile-26B131" \
     --kernel "$SYS_KERN" --boot-kc "$BOOT_KC" --dyld-cache "$ROS_DSC" \
     --donor-amfi "$APPLE_TMP/kdk-donors/AppleMobileFileIntegrity" \
     --donor-sandbox "$APPLE_TMP/kdk-donors/Sandbox" \
     --donor-endpoint "$APPLE_TMP/kdk-donors/EndpointSecurity" \
-    --donor-iosurface "$APPLE_TMP/kdk-donors/IOSurface" \
     --out "$BUILD_STORE/commpage"
-  python3 -I "$WORK/hao-patcher/tools/kernel-foundation/make" build-repairs \
+  python3 -I "$WORK/hao-patcher/tools/kernel-fixes/kernel-fixes" build-repairs \
     --capture "$APPLE_TMP/profile-26B131/early-vm.json" \
     --boot-kc "$BOOT_KC" \
     --commpage-artifact "$BUILD_STORE/commpage" \
