@@ -499,7 +499,12 @@ def upgrade_target_hao_runtime(disk_dev: str, kit_dir: Path) -> None:
             subprocess.run(['diskutil', 'unmount', str(mnt)], check=False)
 
 
-def install_arm64_tools_to_target(disk_dev: str, kit_dir: Path, python_x86_64_tgz: Path | None = None) -> None:
+def install_arm64_tools_to_target(
+    disk_dev: str,
+    kit_dir: Path,
+    python_x86_64_tgz: Path | None = None,
+    bridge_url: str | None = None,
+) -> None:
     """Copy hao-runtime-tools and standalone Python onto the target Data APFS volume."""
     tools_src = kit_dir / 'hao-runtime-tools'
     if not tools_src.is_dir():
@@ -530,6 +535,13 @@ def install_arm64_tools_to_target(disk_dev: str, kit_dir: Path, python_x86_64_tg
                 py_dest = dest / 'python'
                 py_dest.mkdir(parents=True, exist_ok=True)
                 run(['tar', '-xzf', str(python_x86_64_tgz), '-C', str(py_dest), '--strip-components=1'])
+            if bridge_url:
+                try:
+                    gta_dst = dest / 'guest-tools-agent.py'
+                    fetch(f"{bridge_url.rstrip('/')}/guest-tools-agent.py", gta_dst)
+                    os.chmod(gta_dst, 0o755)
+                except Exception as err:
+                    print(f'WARN: could not refresh guest-tools-agent.py from bridge ({err}); keeping kit copy', flush=True)
             # Expose hao-stub, front/stub.o, and libhao dylibs under /usr/local/lib/hao
             local_hao = mnt / 'usr' / 'local' / 'lib' / 'hao'
             (local_hao / 'front').mkdir(parents=True, exist_ok=True)
@@ -857,7 +869,7 @@ def main() -> int:
     emit_guest_progress(90, 'ReimsGraphics Kext と ARM64 実行環境を書き込んでいます…')
     upgrade_target_hao_runtime(target_disk, kit_dir)
     py_x64_tgz = patcher_dir / tp['python_x86_64']['relpath']
-    install_arm64_tools_to_target(target_disk, kit_dir, py_x64_tgz)
+    install_arm64_tools_to_target(target_disk, kit_dir, py_x64_tgz, bridge_url=base_bridge)
 
     out_tar = work / 'gg-oc.tar.gz'
     export_bound_opencore(f'/dev/{target_disk}', kit_dir, out_tar)

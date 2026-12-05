@@ -746,16 +746,37 @@ def free_port() -> int:
 def ensure_kit_downloaded(pins: dict, cache_dir: Path) -> Path:
     repo = pins['release_repository']
     asset = pins['kit_asset']
+    expected_sha = (pins.get('kit_sha256') or '').strip().lower() or None
+    tag = (pins.get('id') or '').strip()
     dest = cache_dir / asset
     if dest.is_file():
-        return dest
+        if not expected_sha or compute_sha256(dest).lower() == expected_sha:
+            return dest
+        dest.unlink(missing_ok=True)
     emit_progress(15, f'{repo} から GoldenGateKit をダウンロードしています…')
-    url = f'https://github.com/{repo}/releases/latest/download/{asset}'
-    try:
-        download_resumable(url, dest, label='GoldenGateKit', pct_start=15, pct_end=19)
-        return dest
-    except urllib.error.HTTPError as err:
-        raise RuntimeError(f'GoldenGateKit download failed ({err}) from {url}') from err
+    urls = []
+    if tag:
+        urls.append(f'https://github.com/{repo}/releases/download/{tag}/{asset}')
+    urls.append(f'https://github.com/{repo}/releases/latest/download/{asset}')
+    last_err: Exception | None = None
+    for url in urls:
+        try:
+            download_resumable(url, dest, expected_sha256=expected_sha, label='GoldenGateKit', pct_start=15, pct_end=19)
+            return dest
+        except urllib.error.HTTPError as err:
+            last_err = err
+            if err.code == HTTPStatus.NOT_FOUND and url != urls[-1]:
+                continue
+            raise RuntimeError(f'GoldenGateKit download failed ({err}) from {url}') from err
+    raise RuntimeError(f'GoldenGateKit download failed ({last_err})')
+
+
+def _locate_guest_tools_agent() -> Path | None:
+    here = Path(__file__).resolve().parent
+    for cand in (here.parent / 'guest-tools-agent.py', here / 'guest-tools-agent.py'):
+        if cand.is_file():
+            return cand
+    return None
 
 
 def unpack_oc_bundle(upload_tgz: Path, out_oc_dir: Path) -> None:
@@ -867,6 +888,9 @@ def run_zero_donor_recovery_build(
             '/guest_assemble_driver.py': driver_py,
             **sha_routes,
         }
+        gta = _locate_guest_tools_agent()
+        if gta is not None:
+            routes['/guest-tools-agent.py'] = gta
 
         upload_tgz = tmp / 'gg-oc.tar.gz'
         qmp_port = free_port()
@@ -1042,6 +1066,9 @@ def run_build(args: argparse.Namespace) -> int:
             '/guest_assemble_driver.py': driver_py,
             **sha_routes,
         }
+        gta = _locate_guest_tools_agent()
+        if gta is not None:
+            routes['/guest-tools-agent.py'] = gta
         ssh_port = free_port()
         cfg = donor['config']
         guest_user = donor['guest'].get('user') or 'root'
