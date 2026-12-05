@@ -474,6 +474,39 @@ def install_arm64_tools_to_target(disk_dev: str, kit_dir: Path, python_x86_64_tg
                 py_dest = dest / 'python'
                 py_dest.mkdir(parents=True, exist_ok=True)
                 run(['tar', '-xzf', str(python_x86_64_tgz), '-C', str(py_dest), '--strip-components=1'])
+            # Expose hao-stub, front/stub.o, and libhao dylibs under /usr/local/lib/hao
+            local_hao = mnt / 'usr' / 'local' / 'lib' / 'hao'
+            (local_hao / 'front').mkdir(parents=True, exist_ok=True)
+            for link_rel, target_path in (
+                ('hao-stub', '/private/var/db/reims-arm64-tools/bin/hao-stub'),
+                ('front/stub.o', '/private/var/db/reims-arm64-tools/bin/front/stub.o'),
+                ('libhao.dylib', '/usr/lib/hao/libhao.dylib'),
+                ('libhao_identity.dylib', '/usr/lib/hao/libhao_identity.dylib'),
+                ('libhao_async_contract.dylib', '/usr/lib/hao/libhao_async_contract.dylib'),
+            ):
+                lp = local_hao / link_rel
+                if lp.is_symlink() or lp.exists():
+                    lp.unlink()
+                lp.symlink_to(target_path)
+            # Install com.reims.hao-embedd LaunchDaemon to auto-embed arm64-only apps
+            ld_dir = mnt / 'Library' / 'LaunchDaemons'
+            ld_dir.mkdir(parents=True, exist_ok=True)
+            plist_path = ld_dir / 'com.reims.hao-embedd.plist'
+            plist_data = {
+                'Label': 'com.reims.hao-embedd',
+                'ProgramArguments': [
+                    '/private/var/db/reims-arm64-tools/python/bin/python3',
+                    '/private/var/db/reims-arm64-tools/guest-tools-agent.py',
+                    '--auto-embed',
+                ],
+                'WatchPaths': ['/Applications'],
+                'StartInterval': 15,
+                'RunAtLoad': True,
+                'StandardOutPath': '/var/log/reims-hao-embedd.log',
+                'StandardErrorPath': '/var/log/reims-hao-embedd.log',
+            }
+            plist_path.write_bytes(plistlib.dumps(plist_data))
+            os.chmod(plist_path, 0o644)
         except Exception as err:
             print(f'WARN: could not copy arm64 tools onto Data volume: {err}', flush=True)
         finally:
