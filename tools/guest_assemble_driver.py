@@ -443,6 +443,62 @@ def export_bound_opencore(disk_dev: str, kit_dir: Path, out_tar: Path) -> None:
             subprocess.run(['diskutil', 'unmount', str(mnt)], check=False)
 
 
+def upgrade_target_hao_runtime(disk_dev: str, kit_dir: Path) -> None:
+    """Upgrade /usr/lib/hao and /usr/libexec/hao on the target System APFS volume from kit_dir."""
+    bin_src = kit_dir / 'hao-runtime-tools' / 'bin'
+    if not bin_src.is_dir():
+        return
+    try:
+        apfs_info = plistlib.loads(subprocess.check_output(['diskutil', 'apfs', 'list', '-plist', disk_dev]))
+    except Exception:
+        return
+    sys_dev = None
+    for c in apfs_info.get('Containers', []):
+        for v in c.get('Volumes', []):
+            roles = v.get('Roles', [])
+            if 'System' in roles:
+                sys_dev = v.get('DeviceIdentifier')
+                break
+    if not sys_dev:
+        return
+    with tempfile.TemporaryDirectory(prefix='gg-sys-hao-') as td:
+        mnt = Path(td) / 'sys'
+        mnt.mkdir()
+        try:
+            run(['diskutil', 'mount', '-mountPoint', str(mnt), sys_dev])
+            lib_dst = mnt / 'usr' / 'lib' / 'hao'
+            libexec_dst = mnt / 'usr' / 'libexec'
+            lib_dst.mkdir(parents=True, exist_ok=True)
+            libexec_dst.mkdir(parents=True, exist_ok=True)
+            updated = 0
+            for dylib in ('libhao.dylib', 'libhao_identity.dylib', 'libhao_swift_compat.dylib'):
+                src_f = bin_src / dylib
+                if src_f.is_file():
+                    dst_f = lib_dst / dylib
+                    shutil.copy2(src_f, dst_f)
+                    os.chmod(dst_f, 0o755)
+                    updated += 1
+            hao_bin = bin_src / 'hao'
+            if hao_bin.is_file():
+                dst_hao = libexec_dst / 'hao'
+                shutil.copy2(hao_bin, dst_hao)
+                os.chmod(dst_hao, 0o755)
+                updated += 1
+            if updated:
+                bless_res = subprocess.run(
+                    ['bless', '--mount', str(mnt), '--bootefi', '--create-snapshot'],
+                    capture_output=True, text=True, check=False,
+                )
+                if bless_res.returncode != 0:
+                    print(f'WARN: bless --create-snapshot returned {bless_res.returncode}: {bless_res.stderr.strip()}', flush=True)
+                else:
+                    print(f'==> Upgraded {updated} patched hao-runtime binaries on {sys_dev} and created APFS snapshot', flush=True)
+        except Exception as err:
+            print(f'WARN: could not upgrade hao-runtime on System volume: {err}', flush=True)
+        finally:
+            subprocess.run(['diskutil', 'unmount', str(mnt)], check=False)
+
+
 def install_arm64_tools_to_target(disk_dev: str, kit_dir: Path, python_x86_64_tgz: Path | None = None) -> None:
     """Copy hao-runtime-tools and standalone Python onto the target Data APFS volume."""
     tools_src = kit_dir / 'hao-runtime-tools'
@@ -500,7 +556,7 @@ def install_arm64_tools_to_target(disk_dev: str, kit_dir: Path, python_x86_64_tg
                     '--auto-embed',
                 ],
                 'WatchPaths': ['/Applications'],
-                'StartInterval': 15,
+                'StartInterval': 5,
                 'RunAtLoad': True,
                 'StandardOutPath': '/var/log/reims-hao-embedd.log',
                 'StandardErrorPath': '/var/log/reims-hao-embedd.log',
@@ -799,6 +855,7 @@ def main() -> int:
     ], cwd=patcher_dir, env=env_asm)
 
     emit_guest_progress(90, 'ReimsGraphics Kext と ARM64 実行環境を書き込んでいます…')
+    upgrade_target_hao_runtime(target_disk, kit_dir)
     py_x64_tgz = patcher_dir / tp['python_x86_64']['relpath']
     install_arm64_tools_to_target(target_disk, kit_dir, py_x64_tgz)
 

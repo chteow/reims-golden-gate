@@ -30,7 +30,7 @@ class GoldenGateTests(unittest.TestCase):
         self.assertEqual(pins['golden_gate']['build'], '26B131')
         self.assertEqual(pins['golden_gate']['darwin_version'], '27.2.0')
         self.assertEqual(len(pins['golden_gate']['ipsw_sha256']), 64)
-        self.assertEqual(pins['sources']['hao_runtime']['commit'], '5277488223fffc73a5a88ccdbd0d2121ad4150a2')
+        self.assertEqual(pins['sources']['hao_runtime']['commit'], 'f3abab48c2a6022c2bd1a24aede6ba42fdb7076e')
         self.assertIn('third_party_downloads', pins)
         self.assertEqual(len(pins['third_party_downloads']['python_site_wheels']), 13)
         for kext in ('Lilu', 'RestrictEvents', 'CryptexFixup'):
@@ -305,6 +305,18 @@ class GoldenGateTests(unittest.TestCase):
             off = (10 * w + x) * 3
             white_bar[off:off + 3] = b'\xeb\xeb\xeb'
         self.assertTrue(ipsw_builder.ppm_has_recovery_menubar(w, h, bytes(white_bar)))
+
+    def test_hao_patch_and_guest_agent(self) -> None:
+        patch_path = ROOT / 'patches/hao-runtime-electron.patch'
+        raw = patch_path.read_bytes()
+        self.assertNotIn(b'\r', raw, 'hao-runtime-electron.patch must use LF line endings')
+        text = raw.decode('utf-8')
+        for needle in ('O_CLOFORK', '_dyld_get_dlopen_image_header', 'empty_hops', 'maybe_inject_chromium_jitless'):
+            self.assertIn(needle, text)
+        import py_compile
+        agent_path = ROOT / 'tools/guest-tools-agent.py'
+        self.assertTrue(agent_path.is_file())
+        py_compile.compile(str(agent_path), doraise=True)
 
 
 if __name__ == '__main__':
