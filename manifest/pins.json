@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "id": "gg-engine-b0de598f-335289fb-1",
+  "id": "gg-engine-000f4824-335289fb-1",
   "release_repository": "tqmane/reims-golden-gate",
   "asset": "GoldenGateEngine-win-x64.zip",
   "kit_asset": "GoldenGateKit-macos.tar.gz",
@@ -9,7 +9,7 @@
     "reims": {
       "repository": "https://github.com/tqmane/reims-vgpu",
       "branch": "fix/gg-metal-c9",
-      "commit": "b0de598ff77a1ac69c5713a3005e0004b011d788"
+      "commit": "000f4824e0b0d02b5a286965df8892234c9fb89e"
     },
     "qemu": {
       "repository": "https://github.com/tqmane/qemu-reims-vgpu",
@@ -18,7 +18,7 @@
     },
     "metal2vulkan": {
       "repository": "https://github.com/tqmane/metal2vulkan",
-      "commit": "4022b9ab5c03a16e77f374230d154ce26ebe31fe"
+      "commit": "5dc848d63605f7649cd8e452f1c2ed5f0d625a41"
     },
     "hao_patcher": {
       "repository": "https://github.com/lythka/hao-patcher",
