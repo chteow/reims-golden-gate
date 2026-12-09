@@ -13,3 +13,11 @@ Automated **macOS 27 Golden Gate (`26B131`)** build pipeline, OpenCore runtime k
 3. **IPSW -> Golden Gate `.qcow2` & OpenCore Automation (`tools/`)**:
    - `tools/ipsw_builder.py`: accepts a macOS 27 `.ipsw` (or downloads the public Apple `26B131` IPSW), orchestrates a local macOS donor VM in Reims over QMP/SSH + localhost HTTP bridge (no separate Mac required), runs `hao-patcher`'s `generic-26B131` + `ReimsGraphics` assembly onto a target `.qcow2`, and exports the BootKC-bound OpenCore kit (`<disk>.gg-oc/`).
    - `tools/oc_extract.py`: extracts per-disk matched OpenCore elements (`apfs.efi`, `HaoExec.kext`, `IntelCommpage.kext`, Darwin 27 `Kernel -> Patch` entries) directly from an imported `.qcow2`/`.img` EFI partition or donor ISO/VM so standalone disk imports boot seamlessly.
+
+## Ubuntu / Linux KVM (reims-ctl)
+
+To run the zero-donor build on a native Ubuntu host with KVM and boot the result with
+[reims-vgpu](https://github.com/steelbrain/reims-vgpu)'s `reims-ctl`, use the scripts in [`linux/`](linux/README.md):
+`01_get_ipsw.sh` → `prepare_clt.sh` → `02_build_golden_gate.sh` → `03_create_vm.sh`. The
+[Linux README](linux/README.md) covers the host requirements (`kvm.ignore_msrs=1`, Linux 7.2+ for reims-vgpu's GPU),
+how a build resumes after a failure, and the OpenCore image `make_gg_opencore.sh` makes for `reims-ctl`.
