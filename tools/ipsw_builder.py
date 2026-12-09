@@ -289,6 +289,11 @@ class RangeBridgeHandler(BaseHTTPRequestHandler):
 
         if req_path in mem_routes:
             blob = mem_routes[req_path]
+            # gg: the guest fetched bootstrap.sh, so Terminal is running it: stop the GUI automation from typing
+            # the command again (the first /progress can now come many minutes later, after the CLT download).
+            ev = getattr(self.server, 'bridge_active', None)
+            if ev is not None and send_body:
+                ev.set()
             self.send_response(HTTPStatus.OK)
             self.send_header('Accept-Ranges', 'bytes')
             self.send_header('Content-Length', str(len(blob)))
@@ -570,16 +575,24 @@ def build_bootstrap_sh(bridge_port: int, python_sha: str, target_serial: str, wo
     script = f"""#!/bin/bash
 set -euo pipefail
 BRIDGE="http://10.0.2.2:{bridge_port}"
-WORK_DEV="$(diskutil list physical | awk '/{work_serial}/{{print $1}}' || true)"
-if [ -z "$WORK_DEV" ]; then
-  for d in $(diskutil list -plist physical | plutil -convert xml1 -o - - | grep -oE 'disk[0-9]+' | sort -u); do
-    if diskutil info "$d" | grep -qiE '{work_serial}|External|Virtual'; then
-      if ! diskutil info "$d" | grep -qi '{target_serial}'; then
-        WORK_DEV="$d"
-      fi
-    fi
-  done
-fi
+# Pick the GGWORK disk: exact serial match, else the SMALLEST blank physical disk >= 20 GiB
+# (work qcow2 = 90G, target = 100G). The old 'External|Virtual' grep matched every disk
+# ("Virtual: No"), so it could erase the small Recovery boot disk as GGWORK -> ENOSPC.
+# Reuse a GGWORK volume from an earlier run (persistent work disk): mount it, never erase it.
+[ -d /Volumes/GGWORK ] || diskutil mount GGWORK >/dev/null 2>&1 || true
+WORK_DEV=""
+best=0
+[ -d /Volumes/GGWORK ] && echo "GGWORK volume already present: reusing it" || \
+for d in $(diskutil list physical | grep -oE '^/dev/disk[0-9]+' | sed 's#/dev/##'); do
+  info="$(diskutil info "$d" 2>/dev/null || true)"
+  echo "$info" | grep -qi '{target_serial}' && continue
+  if echo "$info" | grep -qi '{work_serial}'; then WORK_DEV="$d"; break; fi
+  size="$(diskutil info -plist "$d" | plutil -extract TotalSize raw -o - - 2>/dev/null || echo 0)"
+  [ "$size" -ge 21474836480 ] 2>/dev/null || continue
+  diskutil list "$d" | grep -qE '^ +[1-9][0-9]*:' && continue
+  if [ "$best" = 0 ] || [ "$size" -lt "$best" ]; then best="$size"; WORK_DEV="$d"; fi
+done
+echo "GGWORK disk selected: ${{WORK_DEV:-<none>}}"
 if [ -n "$WORK_DEV" ] && [ ! -d /Volumes/GGWORK ]; then
   diskutil eraseDisk APFS GGWORK "/dev/$WORK_DEV"
 fi
@@ -701,6 +714,7 @@ def prepare_recovery_boot_image(pins: dict, cache_dir: Path, work_dir: Path) -> 
     cfg['DeviceProperties']['Delete'] = {}
 
     cfg.setdefault('Booter', {}).setdefault('Quirks', {}).update({
+        'SetupVirtualMap': True,
         'EnableWriteUnprotector': False,
         'RebuildAppleMemoryMap': True,
         'SyncRuntimePermissions': True,
@@ -710,6 +724,7 @@ def prepare_recovery_boot_image(pins: dict, cache_dir: Path, work_dir: Path) -> 
         'AppleXcpmExtraMsrs': True,
         'DisableLinkeditJettison': False,
         'ForceSecureBootScheme': False,
+        'ProvideCurrentCpuInfo': True,
     })
     cfg['Misc']['Boot'].update({'ShowPicker': False, 'Timeout': 0, 'HideAuxiliary': False, 'PollAppleHotKeys': True, 'PickerMode': 'Builtin'})
     cfg['Misc']['Debug'].update({'AppleDebug': False, 'ApplePanic': True, 'DisableWatchDog': True, 'Target': 0})
@@ -717,7 +732,7 @@ def prepare_recovery_boot_image(pins: dict, cache_dir: Path, work_dir: Path) -> 
     apple_guid = '7C436110-AB2A-4BBB-A880-FE41995C9F82'
     nvram_add = cfg['NVRAM'].setdefault('Add', {}).setdefault(apple_guid, {})
     nvram_add.update({
-        'boot-args': '-v keepsyms=1 serial=3 debug=0x108 -no_compat_check amfi_get_out_of_my_way=1',
+        'boot-args': '-v debug=0x100 keepsyms=1 serial=3 debug=0x108 -no_compat_check amfi_get_out_of_my_way=1',
         'csr-active-config': b'\x03\x00\x00\x00',
         'prev-lang:kbd': b'en:252',
         'run-efi-updater': 'No',
@@ -893,6 +908,7 @@ def resolve_ovmf_firmware(qemu_exe: Path, cache_dir: Path, pins: dict) -> tuple[
     """Locate OVMF code/vars in engine tree or cache."""
     candidates = [
         (qemu_exe.parent.parent / 'share' / 'qemu' / 'edk2-x86_64-code.fd', qemu_exe.parent.parent / 'share' / 'qemu' / 'edk2-i386-vars.fd'),
+        (qemu_exe.parent.parent / 'share' / 'OVMF' / 'edk2-x86_64-code.fd', qemu_exe.parent.parent / 'share' / 'OVMF' / 'edk2-i386-vars.fd'),
         (qemu_exe.parent.parent / 'share' / 'edk2-x86_64-code.fd', qemu_exe.parent.parent / 'share' / 'edk2-i386-vars.fd'),
         (qemu_exe.parent / 'share' / 'qemu' / 'edk2-x86_64-code.fd', qemu_exe.parent / 'share' / 'qemu' / 'edk2-i386-vars.fd'),
         (qemu_exe.parent / 'share' / 'edk2-x86_64-code.fd', qemu_exe.parent / 'share' / 'edk2-i386-vars.fd'),
@@ -963,8 +979,15 @@ def run_zero_donor_recovery_build(
         rec_img = prepare_recovery_boot_image(pins, cache_dir, tmp)
         nvram_vars = tmp / 'ovmf_vars.fd'
         shutil.copy2(fw_vars_tpl, nvram_vars)
-        work_qcow2 = tmp / 'gg-work.qcow2'
-        subprocess.run([str(qemu_img), 'create', '-f', 'qcow2', str(work_qcow2), '90G'], check=True)
+        # gg: keep the work disk between runs (resume cache, Command Line Tools, decrypted images live on it).
+        # GG_FRESH_WORK=1 discards it.
+        work_qcow2 = cache_dir / 'gg-work.qcow2'
+        if os.environ.get('GG_FRESH_WORK') == '1' and work_qcow2.exists():
+            work_qcow2.unlink()
+        if work_qcow2.exists():
+            print(f'Reusing persistent work disk {work_qcow2}', flush=True)
+        else:
+            subprocess.run([str(qemu_img), 'create', '-f', 'qcow2', str(work_qcow2), '90G'], check=True)
 
         emit_progress(26, 'ホスト側パッケージキャッシュと HTTP Range ブリッジを準備しています…')
         sha_routes, proxy_map = stage_host_mirror_assets(pins, cache_dir)
@@ -980,6 +1003,9 @@ def run_zero_donor_recovery_build(
         gta = _locate_guest_tools_agent()
         if gta is not None:
             routes['/guest-tools-agent.py'] = gta
+        clt_tgz = cache_dir / 'clt.tar.gz'  # from prepare_clt.sh (Apple Command Line Tools for the Recovery VM)
+        if clt_tgz.is_file():
+            routes['/clt.tar.gz'] = clt_tgz
 
         upload_tgz = tmp / 'gg-oc.tar.gz'
         qmp_port = free_port()
@@ -995,10 +1021,10 @@ def run_zero_donor_recovery_build(
             qemu_cmd = [
                 str(qemu_exe),
                 '-L', str(fw_dir),
-                '-accel', 'whpx,hyperv=off',
+                '-accel', 'kvm',
                 '-machine', 'q35,memory-backend=ram,max-ram-below-4g=1G',
                 '-object', 'memory-backend-ram,id=ram,size=8192M',
-                '-cpu', 'Haswell-noTSX,stepping=3,vendor=GenuineIntel,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt,-arat,enforce',
+                '-cpu', 'Haswell-noTSX,stepping=3,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+xsave,+xsaveopt',
                 '-smp', '4',
                 '-global', 'ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off',
                 '-global', 'ICH9-LPC.disable_s3=1',
@@ -1010,7 +1036,7 @@ def run_zero_donor_recovery_build(
                 '-device', 'ich9-ahci,id=sata,addr=0x2',
                 '-drive', f'id=recov,if=none,format=raw,snapshot=on,file={rec_img}',
                 '-device', 'ide-hd,bus=sata.2,drive=recov,bootindex=1',
-                '-device', 'qemu-xhci,id=xhci,addr=0x5,p2=8,p3=6,conditional-intr-mapping=on',
+                '-device', 'qemu-xhci,id=xhci,addr=0x5,p2=8,p3=6',
                 '-device', 'usb-kbd,id=kbd,bus=xhci.0',
                 '-device', 'usb-tablet,id=tablet,bus=xhci.0',
                 '-drive', f'id=ggwork,if=none,format=qcow2,file={work_qcow2}',
@@ -1022,6 +1048,7 @@ def run_zero_donor_recovery_build(
                 '-vga', 'std',
                 '-display', 'none',
                 '-serial', f'file:{serial_log}',
+                '-vnc', ':2',
                 '-qmp', f'tcp:127.0.0.1:{qmp_port},server=on,wait=off',
             ]
             qemu_stderr_log = tmp / 'recovery-qemu-stderr.log'
@@ -1066,7 +1093,15 @@ def run_zero_donor_recovery_build(
                     emit_progress(30, 'Recovery Terminal から自動インストーラーを起動しています…')
                     fetch_cmd = f'curl -fsSL http://10.0.2.2:{srv.port}/bootstrap.sh -o /tmp/b.sh\n'
                     run_cmd = 'bash /tmp/b.sh\n'
+                    # The menubar appears before Recovery is ready for input; clicks that land too early can
+                    # open Recovery's Web Browser / Help instead of Utilities > Terminal. Let it settle first.
+                    time.sleep(20)
                     for attempt in range(1, 4):
+                        # Dismiss any open menu/sheet left over from a previous attempt.
+                        qmp.send_key(['esc'])
+                        time.sleep(0.5)
+                        qmp.send_key(['esc'])
+                        time.sleep(0.5)
                         qmp.click_abs(242, 16, width=screen_w, height=screen_h)
                         time.sleep(1.5)
                         qmp.type_text('ter\n', hold_time_ms=35, sleep_sec=0.1)
@@ -1079,12 +1114,21 @@ def run_zero_donor_recovery_build(
                         if srv.bridge_active.wait(timeout=30):
                             break
                         if attempt == 3:
+                            print('', flush=True)
+                            print('*** Automatic Terminal launch failed. Finish it by hand in VNC (localhost:5902):', flush=True)
+                            print('***   1. Quit any other app (e.g. Web Browser: Cmd+Q)', flush=True)
+                            print('***   2. Menu bar: Utilities > Terminal', flush=True)
+                            print(f'***   3. Type: curl -fsSL http://10.0.2.2:{srv.port}/bootstrap.sh -o /tmp/b.sh && bash /tmp/b.sh', flush=True)
+                            print('*** Waiting up to 20 minutes...', flush=True)
+                            if srv.bridge_active.wait(timeout=1200):
+                                break
                             raise RuntimeError('Recovery Terminal failed to contact host HTTP bridge after 3 attempts')
                 finally:
                     qmp.close()
 
                 # Wait for completion from guest
-                build_deadline = time.time() + 7200
+                # gg: default 8 h (was 2 h); GG_BUILD_HOURS overrides. Meanwhile you can re-run bash /tmp/b.sh in VNC.
+                build_deadline = time.time() + 3600 * float(os.environ.get('GG_BUILD_HOURS', '8'))
                 while time.time() < build_deadline and proc.poll() is None:
                     if srv.upload_received.wait(timeout=5):
                         break
@@ -1177,10 +1221,10 @@ def run_build(args: argparse.Namespace) -> int:
                 qemu_cmd = [
                     str(qemu_exe),
                     '-L', str(Path(cfg['firmware_code']).parent),
-                    '-accel', 'whpx,hyperv=off',
+                    '-accel', 'kvm',
                     '-machine', 'q35,memory-backend=ram,max-ram-below-4g=1G',
                     '-object', f'memory-backend-ram,id=ram,size={max(8192, int(cfg.get("memory_mib", 8192)))}M',
-                    '-cpu', cfg.get('cpu', 'Haswell-noTSX,enforce'),
+                    '-cpu', cfg.get('cpu', 'Haswell-noTSX'),
                     '-smp', str(max(4, int(cfg.get('cpus', 4)))),
                     '-global', 'ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off',
                     '-global', 'ICH9-LPC.disable_s3=1',
